@@ -37,7 +37,7 @@ Wi-Fi-populated board device trees.
  # pci_root.c driver but don't support standard ECAM config access.
 --- /dev/null
 +++ b/drivers/pci/controller/dwc/pcie-zx279133.c
-@@ -0,0 +1,1680 @@
+@@ -0,0 +1,2043 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/*
 + * PCIe Root Complex and MSI controller driver for ZTE ZX279133 / ZX279132 SoCs
@@ -49,7 +49,7 @@ Wi-Fi-populated board device trees.
 + *    the dual-lane PCIe SerDes PHY @ 0x15204000.
 + *  - ZX279132: 3x controllers (pcie0 @ 0x15200000, pcie1 @ 0x15204000,
 + *    pcie2 @ 0x15202000) sharing the tri-lane PCIe SerDes PHY @ 0x15206000
-+ *    initialized by U-Boot prior to Linux handoff.
++ *    initialized by this driver during boot.
 + *  - Dedicated MSI vector-slave routing per RC: each of the 32 DesignWare
 + *    iMSI-RX status bits (DBI + 0x830) wires 1:1 to 32 consecutive GICv3 SPIs
 + *    declared in the companion msi-controller DT node ("msi_num").
@@ -102,6 +102,8 @@ Wi-Fi-populated board device trees.
 +#define ZX132_PCIE_PHY12_CAL_FAIL_2L	GENMASK(15, 14)
 +#define ZX132_PCIE0_CSR_PHYS		0x15200000ULL
 +#define ZX132_PCIE1_CSR_PHYS		0x15204000ULL
++#define ZX132_PCIE2_CSR_PHYS		0x15202000ULL
++#define ZX132_PCIE_CSR_WRAP_SIZE	0x2000UL
 +#define ZX_PCIE_CSR_LINK_STATUS		0x1100
 +#define ZX_PCIE_CSR_RDLH_XMLH_UP	BIT(0)
 +#define ZX132_PCIE_CSR_APP_STATUS	0x1108
@@ -112,6 +114,8 @@ Wi-Fi-populated board device trees.
 +#define ZX132_PHY_STS0			0x03c
 +#define ZX132_PHY_STS12			0x1dc
 +#define ZX132_PHY_STS12_PLL_READY	BIT(6)
++#define ZX132_PHY_WARM_REG		0x028
++#define ZX132_PHY_WARM_VAL		0x00000e98U
 +
 +/* SYSCTRL (0x10e00000) PERST#, AXI attributes & CCI coherency offsets */
 +#define ZX_SYS_PCIE0_PERST		0x0040
@@ -192,6 +196,7 @@ Wi-Fi-populated board device trees.
 +	u32			perst_off;
 +	u32			spimode_mask;
 +	bool			is_zx279132;
++	bool			is_g7615;
 +	bool			hw_powered;
 +	bool			pcie_retrain;
 +	struct zx279133_msi	*msi;
@@ -203,7 +208,6 @@ Wi-Fi-populated board device trees.
 +static DEFINE_MUTEX(zx279133_phy_mutex);
 +static LIST_HEAD(zx279133_pcie_ports);
 +static bool zx279133_phy_initialized;
-+static bool zx279133_phy_cold_boot;
 +
 +struct zx_serdes_reg {
 +	u16	off;
@@ -712,6 +716,265 @@ Wi-Fi-populated board device trees.
 +		usleep_range(500, 600);
 +}
 +
++
++/*
++ * OEM 4.19 __zx_pcie_read/__zx_pcie_write use dsb ld / dsb st around MMIO.
++ * Use the same barriers for every register access in the OEM-emulated path.
++ */
++static inline u32 zx279132_oem_readl(void __iomem *addr)
++{
++	u32 v = __raw_readl(addr);
++
++#ifdef CONFIG_ARM64
++	asm volatile("dsb ld" ::: "memory");
++#else
++	rmb();
++#endif
++	return v;
++}
++
++static inline void zx279132_oem_writel(u32 v, void __iomem *addr)
++{
++#ifdef CONFIG_ARM64
++	asm volatile("dsb st" ::: "memory");
++#else
++	wmb();
++#endif
++	__raw_writel(v, addr);
++}
++
++/*
++ * OEM wait loops execute __const_udelay(0x418958) (about 1 ms per iteration
++ * on arm64).  Keep the same calibrated busy delay while letting callers
++ * express the actual delay in milliseconds.
++ */
++static void zx279132_pcie_delay_ms(unsigned int ms)
++{
++	unsigned int i;
++
++	for (i = 0; i < ms; i++)
++		__const_udelay(0x418958UL);
++}
++
++static void zx279132_pcie_write_tbl(struct zx279133_pcie *pcie,
++				    const struct zx_serdes_reg *tbl, size_t len,
++				    u16 override_off, u32 override_val)
++{
++	size_t i;
++
++	for (i = 0; i < len; i++) {
++		u32 val = tbl[i].val;
++
++		if (override_off && tbl[i].off == override_off)
++			val = override_val;
++		zx279132_oem_writel(val, pcie->phy_base + tbl[i].off);
++	}
++}
++
++static void zx279132_pcie_perst_all(struct zx279133_pcie *pcie, bool release)
++{
++	static const u32 offs[] = {
++		ZX_SYS_PCIE0_PERST,
++		ZX_SYS_PCIE_2000_PERST,
++		ZX132_SYS_PCIE1_PERST,
++	};
++	unsigned int i;
++
++	for (i = 0; i < ARRAY_SIZE(offs); i++) {
++		u32 val = zx279132_oem_readl(pcie->sys_base + offs[i]);
++
++		if (release)
++			val |= ZX_SYS_PERST_RELEASE;
++		else
++			val &= ~ZX_SYS_PERST_RELEASE;
++		zx279132_oem_writel(val, pcie->sys_base + offs[i]);
++	}
++}
++
++static void zx279132_pcie_top60_pulse(struct zx279133_pcie *pcie)
++{
++	u32 v;
++
++	/* OEM: read TOP+0x60, write v & ~BIT(6), 500us, write v | BIT(6), 500us */
++	v = zx279132_oem_readl(pcie->top_base + ZX_TOP_RESET_CTRL);
++	zx279132_oem_writel(v & ~ZX_TOP_PCIE_PHY_RSTN,
++			    pcie->top_base + ZX_TOP_RESET_CTRL);
++	udelay(500);
++	zx279132_oem_writel(v | ZX_TOP_PCIE_PHY_RSTN,
++			    pcie->top_base + ZX_TOP_RESET_CTRL);
++	udelay(500);
++}
++
++static void zx279132_pcie_pll_waits(struct zx279133_pcie *pcie,
++				    u32 clear, u32 set0, u32 set1)
++{
++	u32 v;
++
++	v = zx279132_oem_readl(pcie->phy_base + 0x000);
++	zx279132_oem_writel(v & clear, pcie->phy_base + 0x000);
++	zx279132_pcie_delay_ms(500);
++
++	v = zx279132_oem_readl(pcie->phy_base + 0x000);
++	zx279132_oem_writel(v | set0, pcie->phy_base + 0x000);
++	zx279132_pcie_delay_ms(500);
++
++	v = zx279132_oem_readl(pcie->phy_base + 0x000);
++	zx279132_oem_writel(v | set1, pcie->phy_base + 0x000);
++	zx279132_pcie_delay_ms(10);
++}
++
++static bool zx279132_pcie_phy12_cal_failed(void __iomem *csr1,
++					   void __iomem *csr2,
++					   u32 pcie1_lanes)
++{
++	u32 val, val2;
++
++	if (pcie1_lanes > 1) {
++		val = zx279132_oem_readl(csr1 + ZX132_PCIE_CSR_PHY12_CAL);
++		return !!(val & ZX132_PCIE_PHY12_CAL_FAIL_2L);
++	}
++
++	val2 = zx279132_oem_readl(csr2 + ZX132_PCIE_CSR_PHY12_CAL);
++	if (val2 & ZX132_PCIE_PHY12_CAL_FAIL)
++		return true;
++	val = zx279132_oem_readl(csr1 + ZX132_PCIE_CSR_PHY12_CAL);
++	return !!(val & ZX132_PCIE_PHY12_CAL_FAIL);
++}
++
++static int zx279132_pcie_oem_serdes_init_locked(struct zx279133_pcie *pcie)
++{
++	struct device *dev = pcie->pci.dev;
++	struct device_node *np0, *np1, *np2;
++	void __iomem *csr1 = NULL, *csr2 = NULL;
++	u32 pcie1_lanes = 1;
++	u32 val, val2;
++	int pass;
++	bool warm = false;
++
++	/* 1. TOP+0x60 BIT(6) low 500us / high 500us */
++	zx279132_pcie_top60_pulse(pcie);
++
++	/* 2. OEM PHY0 block: only when /soc/pcie@15200000 exists */
++	np0 = of_find_node_by_path("/soc/pcie@15200000");
++	if (np0) {
++		bool phy0_ok = false;
++
++		of_node_put(np0);
++
++		for (pass = 0; pass < 2; pass++) {
++			zx279132_pcie_write_tbl(pcie, zx132_phy0_init_seq,
++						ARRAY_SIZE(zx132_phy0_init_seq),
++						ZX132_PHY_WARM_REG,
++						warm ? ZX132_PHY_WARM_VAL : 0U);
++			zx279132_pcie_pll_waits(pcie, 0xd1ffffffU,
++						0x0e000000U, 0x20000000U);
++			val2 = zx279132_oem_readl(pcie->csr_base +
++						  ZX132_PCIE_CSR_PHY12_CAL);
++			if (!(val2 & ZX132_PCIE_PHY12_CAL_FAIL)) {
++				phy0_ok = true;
++				break;
++			}
++			if (warm)
++				break;
++			warm = true;
++		}
++		if (!phy0_ok) {
++			dev_err(dev,
++				"ZX279132 PHY0 calibration failed: csr=0x%08x\n",
++				val2);
++			return -EIO;
++		}
++	}
++
++	/* 3. OEM PHY1/2 block: only when both pcie1 and pcie2 DT nodes exist */
++	np1 = of_find_node_by_path("/soc/pcie@15204000");
++	np2 = of_find_node_by_path("/soc/pcie@15202000");
++	if (np1 && np2) {
++		bool phy12_ok = false;
++
++		if (of_property_read_u32(np1, "num-lanes", &pcie1_lanes))
++			dev_dbg(dev, "ZX279132 pcie1 num-lanes missing, default 1\n");
++		of_node_put(np1);
++		of_node_put(np2);
++
++		/*
++		 * The validated OEM sequence reads both CSR calibration
++		 * windows, including the disabled pcie2 wrapper at 0x15202000.
++		 * Map them once and treat mapping failure as an error rather
++		 * than silently reading 0 as "calibration passed".
++		 */
++		csr1 = ioremap(ZX132_PCIE1_CSR_PHYS, ZX132_PCIE_CSR_WRAP_SIZE);
++		if (!csr1) {
++			dev_err(dev, "ZX279132 pcie1 CSR mapping failed\n");
++			return -ENOMEM;
++		}
++		if (pcie1_lanes <= 1) {
++			csr2 = ioremap(ZX132_PCIE2_CSR_PHYS,
++				       ZX132_PCIE_CSR_WRAP_SIZE);
++			if (!csr2) {
++				dev_err(dev, "ZX279132 pcie2 CSR mapping failed\n");
++				iounmap(csr1);
++				return -ENOMEM;
++			}
++		}
++
++		for (pass = 0; pass < 2; pass++) {
++			zx279132_pcie_write_tbl(pcie, zx132_phy12_pre_seq,
++						ARRAY_SIZE(zx132_phy12_pre_seq),
++						0, 0);
++			zx279132_oem_writel(warm ? 0x0e989800U : 0U,
++					    pcie->phy_base + 0x0f0);
++			zx279132_oem_writel(warm ? 0x0000000eU : 0U,
++					    pcie->phy_base + 0x0f4);
++			zx279132_pcie_write_tbl(pcie, zx132_phy12_post_seq,
++						ARRAY_SIZE(zx132_phy12_post_seq),
++						0, 0);
++
++			if (pcie1_lanes <= 1) {
++				val = zx279132_oem_readl(pcie->phy_base + 0x000);
++				zx279132_oem_writel(val | 0x40000000U,
++						    pcie->phy_base + 0x000);
++				val = zx279132_oem_readl(pcie->phy_base + 0x0cc);
++				zx279132_oem_writel(val | 0x00100000U,
++						    pcie->phy_base + 0x0cc);
++			}
++
++			zx279132_pcie_pll_waits(pcie, 0xee07ffffU,
++						0x01f80000U, 0x10000000U);
++
++			if (!zx279132_pcie_phy12_cal_failed(csr1, csr2,
++							    pcie1_lanes)) {
++				phy12_ok = true;
++				break;
++			}
++			if (warm)
++				break;
++			warm = true;
++		}
++
++		iounmap(csr1);
++		if (csr2)
++			iounmap(csr2);
++
++		if (!phy12_ok) {
++			dev_err(dev, "ZX279132 PHY1/2 calibration failed\n");
++			return -EIO;
++		}
++	} else {
++		if (np1)
++			of_node_put(np1);
++		if (np2)
++			of_node_put(np2);
++	}
++
++	/* 4. OEM final 250ms wait and clear SYS+0x40/0x48/0x4c BIT(0) */
++	zx279132_pcie_delay_ms(250);
++	zx279132_pcie_perst_all(pcie, false);
++
++	zx279133_phy_initialized = true;
++	return 0;
++}
++
 +static int zx279132_pcie_serdes_init_locked(struct zx279133_pcie *pcie)
 +{
 +	struct device_node *np0, *np1;
@@ -925,7 +1188,6 @@ Wi-Fi-populated board device trees.
 +				 "ZX279132 PCIe PHY ready (phy0=0x%08x phy3c=0x%08x phy1dc=0x%08x cal0=0x%08x cal1=0x%08x phy0_try=%u phy12_try=%u)\n",
 +				 val, phy3c, phy1dc, cal0, cal1,
 +				 phy0_try, phy12_try);
-+			zx279133_phy_cold_boot = true;
 +			zx279133_phy_initialized = true;
 +			return 0;
 +		}
@@ -957,6 +1219,8 @@ Wi-Fi-populated board device trees.
 +	if (zx279133_phy_initialized)
 +		return 0;
 +
++	if (pcie->is_g7615)
++		return zx279132_pcie_oem_serdes_init_locked(pcie);
 +	if (pcie->is_zx279132)
 +		return zx279132_pcie_serdes_init_locked(pcie);
 +
@@ -1015,7 +1279,6 @@ Wi-Fi-populated board device trees.
 +	val = readl(pcie->sys_base + ZX_SYS_PCIE_2000_PERST);
 +	writel(val | ZX_SYS_PERST_RELEASE, pcie->sys_base + ZX_SYS_PCIE_2000_PERST);
 +
-+	zx279133_phy_cold_boot = true;
 +	zx279133_phy_initialized = true;
 +	return 0;
 +}
@@ -1204,10 +1467,106 @@ Wi-Fi-populated board device trees.
 +	}
 +}
 +
++/*
++ * OEM 4.19.136 zx_pcie_setup_rc() tail (after DBI/ATU setup):
++ *  0x80c |= BIT(17) is done by DWC dw_pcie_setup_rc();
++ *  then CSR+0x1008 |= BIT(11); wait for LTSSM ready; Spimode |= mask;
++ *  SYS+0x40/+0x48/+0x4c |= BIT(0); wait for link L0.
++ *
++ * Deliberate blocking contract:
++ * These waits intentionally have no timeout and never return while the
++ * expected LTSSM/link state is missing.  Boot must stop at the last
++ * "waiting ..." log instead of releasing PERST# or continuing PCIe training
++ * in an unknown hardware state.  Because the function does not return, the
++ * caller cannot retry or continue with further writes after a timeout.
++ *
++ * TODO: Once upstream error handling can safely abort start_link and every
++ * caller/rescan path (including shared PERST# release) honors that error
++ * without any further PCIe register writes, add a timeout here and return
++ * an error instead of blocking forever.
++ */
++static void zx279132_pcie_wait_ltssm(struct zx279133_pcie *pcie, bool want_link)
++{
++	while (true) {
++		u32 app = readl(pcie->csr_base + ZX132_PCIE_CSR_APP_STATUS) &
++			  ZX132_PCIE_LTSSM_MASK;
++		u32 alt = readl(pcie->csr_base + ZX132_PCIE_CSR_LTSSM_ALT) &
++			  ZX132_PCIE_LTSSM_MASK;
++		u32 link = readl(pcie->csr_base + ZX_PCIE_CSR_LINK_STATUS);
++
++		if (want_link) {
++			if (app == ZX132_PCIE_LTSSM_L0 ||
++			    alt == ZX132_PCIE_LTSSM_L0 ||
++			    (link & ZX_PCIE_CSR_RDLH_XMLH_UP))
++				return;
++		} else if (app == 3 || alt == 3 ||
++			   app == ZX132_PCIE_LTSSM_L0 ||
++			   alt == ZX132_PCIE_LTSSM_L0) {
++			return;
++		}
++
++		usleep_range(200, 300);
++	}
++}
++
++static void zx279132_pcie_log_ltssm(struct zx279133_pcie *pcie, const char *phase)
++{
++	struct dw_pcie *pci = &pcie->pci;
++	u32 app = readl(pcie->csr_base + ZX132_PCIE_CSR_APP_STATUS) &
++		  ZX132_PCIE_LTSSM_MASK;
++	u32 alt = readl(pcie->csr_base + ZX132_PCIE_CSR_LTSSM_ALT) &
++		  ZX132_PCIE_LTSSM_MASK;
++	u32 link = readl(pcie->csr_base + ZX_PCIE_CSR_LINK_STATUS);
++
++	dev_info(pci->dev, "ZX279132 %s: app=0x%02x alt=0x%02x link=0x%08x\n",
++		 phase, app, alt, link);
++}
++
++static void zx279132_pcie_oem_start_link(struct zx279133_pcie *pcie)
++{
++	struct dw_pcie *pci = &pcie->pci;
++	u32 val;
++
++	val = zx279132_oem_readl(pcie->csr_base + ZX_PCIE_CSR_APP_CTRL);
++	zx279132_oem_writel(val | ZX_PCIE_CSR_LTSSM_EN,
++			    pcie->csr_base + ZX_PCIE_CSR_APP_CTRL);
++
++	zx279132_pcie_log_ltssm(pcie, "waiting LTSSM before PERST release");
++	zx279132_pcie_wait_ltssm(pcie, false);
++	zx279132_pcie_log_ltssm(pcie, "LTSSM ready, releasing PERST");
++
++	if (pcie->spimode_base && pcie->spimode_mask) {
++		val = zx279132_oem_readl(pcie->spimode_base);
++		zx279132_oem_writel(val | pcie->spimode_mask, pcie->spimode_base);
++	}
++
++	zx279132_pcie_perst_all(pcie, true);
++
++	zx279132_pcie_log_ltssm(pcie, "waiting link L0 after PERST release");
++	zx279132_pcie_wait_ltssm(pcie, true);
++	zx279132_pcie_log_ltssm(pcie, "link ready after PERST release");
++	dev_info(pci->dev, "ZX279132 start_link done: dbi72c=0x%08x\n",
++		 dw_pcie_readl_dbi(pci, 0x72c));
++}
++
++
 +static int zx279133_pcie_start_link(struct dw_pcie *pci)
 +{
 +	struct zx279133_pcie *pcie = to_zx279133_pcie(pci);
 +	u32 val;
++
++	if (pcie->is_g7615) {
++		/*
++		 * The G7615 OEM startup still needs the DBI lane and target
++		 * speed advertisement before PERST# release; promote the link
++		 * to the configured Gen2 speed only after OEM wait reaches L0.
++		 */
++		if (!zx279133_pcie_link_up(pci))
++			zx279133_pcie_config_dbi_lanes(pcie);
++		zx279132_pcie_oem_start_link(pcie);
++		zx279132_pcie_promote_link_speed(pcie);
++		return 0;
++	}
 +
 +	zx279133_pcie_program_msi_hw(pcie);
 +	zx279133_pcie_program_spimode(pcie);
@@ -1297,11 +1656,12 @@ Wi-Fi-populated board device trees.
 +	(void)readl(pcie->csr_base + ZX_PCIE_CSR_APP_CTRL);
 +
 +	/*
-+	 * On ZX279132, keep SYSCTRL + perst_off released here so the next
-+	 * start_link() finishes MSI/DBI configuration with PERST#=1 before
-+	 * issuing its own clean PERST# low pulse and 200 ms LTSSM hold.
++	 * G7615 uses the OEM start_link() path, which has no legacy 20 ms
++	 * PERST# low pulse; assert this port's PERST# on stop so a rescan
++	 * retry really resets the endpoint.  Other ZX279132 boards keep the
++	 * upstream behavior because their start_link() pulses PERST# itself.
 +	 */
-+	if (!pcie->is_zx279132) {
++	if (!pcie->is_zx279132 || pcie->is_g7615) {
 +		val = readl(pcie->sys_base + pcie->perst_off);
 +		writel(val & ~ZX_SYS_PERST_RELEASE,
 +		       pcie->sys_base + pcie->perst_off);
@@ -1475,7 +1835,8 @@ Wi-Fi-populated board device trees.
 +			for (retry = 0; retry < 3; retry++) {
 +				zx279133_pcie_stop_link(&port->pci);
 +				msleep(20);
-+				zx279133_pcie_start_link(&port->pci);
++				if (zx279133_pcie_start_link(&port->pci))
++					break;
 +				if (!dw_pcie_wait_for_link(&port->pci))
 +					break;
 +			}
@@ -1537,6 +1898,8 @@ Wi-Fi-populated board device trees.
 +	pci->ops = &zx279133_dw_pcie_ops;
 +	pci->pp.ops = &zx279133_pcie_host_ops;
 +	pcie->is_zx279132 = soc->is_zx279132;
++	pcie->is_g7615 = pcie->is_zx279132 &&
++			 of_machine_is_compatible("zte,g7615");
 +
 +	ret = zx279133_pcie_bind_msi(pcie);
 +	if (ret)
