@@ -627,11 +627,17 @@ static void stop_laser(void)
 {
 	int rc = g7615_hal_tx_off(g_ctx.periph_fd);
 
-	if (rc)
-		fprintf(stderr, "zte-g7615-oltd: TX OFF failed: %s\n",
+	if (rc) {
+		/*
+		 * Do not disarm the kernel lease on a failed TX-off: keep it
+		 * armed so expiry still forces dtx_tx_cfg off.
+		 */
+		fprintf(stderr,
+			"zte-g7615-oltd: TX OFF failed: %s (keeping TX lease armed)\n",
 			strerror(-rc));
-	else
-		fprintf(stderr, "zte-g7615-oltd: TX gate off\n");
+		return;
+	}
+	fprintf(stderr, "zte-g7615-oltd: TX gate off\n");
 	lease_disarm();
 }
 
