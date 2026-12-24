@@ -298,6 +298,8 @@ static void start_omci(void)
 			G7615_ONU_ID, o->sn);
 		g_omci_retry_ms = 0;
 	}
+	g_next_bcast_ms = mono_ms() + 10000;
+	g_next_window_ms = g_next_bcast_ms;
 	g_state = ST_OMCI;
 }
 
@@ -551,6 +553,32 @@ static void tick_state(void)
 					cfg_steps[g_cfg_idx].name);
 				enter_wait_sn();
 			}
+		}
+		break;
+	case ST_OMCI:
+		/*
+		 * Keep the standard discovery window alive in O5 like the
+		 * vendor stack, so a rebooted/reconnected ONU can respond
+		 * with its serial number and be re-registered.
+		 */
+		if (now >= g_next_bcast_ms) {
+			int rc = send_sn_broadcast();
+
+			if (rc)
+				fprintf(stderr,
+					"zte-g7615-oltd: periodic SN request failed: %s\n",
+					strerror(-rc));
+			g_next_bcast_ms = now + 10000;
+			g_next_window_ms = now + 100;
+		}
+		if (now >= g_next_window_ms) {
+			int rc = g7615_hal_sn_window(g_ctx.periph_fd, false);
+
+			if (rc && rc != -EBUSY)
+				fprintf(stderr,
+					"zte-g7615-oltd: periodic SN window failed: %s\n",
+					strerror(-rc));
+			g_next_window_ms = g_next_bcast_ms + 100;
 		}
 		break;
 	default:
