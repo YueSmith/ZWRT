@@ -524,7 +524,7 @@ int g7615_hal_sn_window(int fd, bool ranging)
 		0x001e4befU, 0x00003778U, 0x37793785U, 0x37864bc8U,
 	};
 	const uint32_t hi[4] = {
-		0x850ff000U, 0x040ff000U, 0xc8001400U, 0x470ff000U,
+		0x850ff000U, 0x040ff000U, 0xd00fe400U, 0x470ff000U,
 	};
 	uint32_t cc = 0;
 	int rc, i;
