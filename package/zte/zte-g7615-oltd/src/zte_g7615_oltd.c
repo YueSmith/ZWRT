@@ -31,6 +31,7 @@
 #define G7615_DATA_ALLOC	0x0100U
 
 #define LEASE_SYSFS	"/sys/bus/spi/devices/spi0.0/tx_lease_ms"
+#define LEASE_STATE_SYSFS "/sys/bus/spi/devices/spi0.0/tx_lease_state"
 #define LEASE_MS	5000
 #define LEASE_FEED_MS	1000
 
@@ -79,6 +80,33 @@ static int lease_feed(void)
 static void lease_disarm(void)
 {
 	(void)write_text(LEASE_SYSFS, "0\n");
+}
+
+static int lease_expiries_read(unsigned int *out)
+{
+	char buf[128];
+	char *p, *end;
+	ssize_t n;
+	int fd = open(LEASE_STATE_SYSFS, O_RDONLY | O_CLOEXEC);
+
+	if (fd < 0)
+		return -errno;
+	n = read(fd, buf, sizeof(buf) - 1);
+	close(fd);
+	if (n <= 0)
+		return n < 0 ? -errno : -EIO;
+	buf[n] = '\0';
+	p = strstr(buf, "expiries=");
+	if (!p)
+		return -ENOENT;
+	p += strlen("expiries=");
+	errno = 0;
+	unsigned long v = strtoul(p, &end, 10);
+
+	if (errno || end == p)
+		return -EINVAL;
+	*out = (unsigned int)v;
+	return 0;
 }
 
 static int if_up(const char *name)
@@ -299,6 +327,32 @@ static void enter_wait_sn(void)
 	g_next_bcast_ms = 0;
 	g_next_window_ms = 0;
 	g_state_deadline_ms = mono_ms() + 60000;
+}
+
+/*
+ * The kernel already forced dtx_tx_cfg off when its TX lease expired (e.g.
+ * while this process was stopped or descheduled).  Re-arm first, then bring
+ * the PON MAC and discovery back up from a clean table state.
+ */
+static int recover_after_lease_expiry(void)
+{
+	int rc;
+
+	rc = g7615_hal_tx_off(g_ctx.periph_fd);
+	if (rc)
+		return rc;
+	rc = g7615_hal_hw_init(g_ctx.periph_fd);
+	if (rc)
+		return rc;
+	omci_olt_onu_forget(&g_ctx.onus[G7615_ONU_ID]);
+	rc = lease_feed();
+	if (rc)
+		return rc;
+	rc = g7615_hal_tx_on(g_ctx.periph_fd);
+	if (rc)
+		return rc;
+	enter_wait_sn();
+	return 0;
 }
 
 static void handle_upstream(uint8_t onu_id, uint8_t msg_id,
@@ -558,7 +612,7 @@ int main(int argc, char **argv)
 	int fd;
 	int rc;
 	int64_t next_lease_ms = 0;
-	int lease_warned = 0;
+	unsigned int lease_expiries_seen = 0;
 
 	(void)argc;
 	(void)argv;
@@ -613,10 +667,15 @@ int main(int argc, char **argv)
 	/* Arm kernel lease before lighting the laser; fail-safe is kernel-side. */
 	rc = lease_feed();
 	if (rc) {
-		fprintf(stderr, "zte-g7615-oltd: WARNING kernel TX lease unavailable: %s\n",
+		fprintf(stderr, "zte-g7615-oltd: kernel TX lease unavailable: %s\n",
 			strerror(-rc));
-		lease_warned = 1;
+		stop_laser();
+		omci_olt_close(&g_ctx);
+		g7615_hal_close(fd);
+		return 1;
 	}
+	if (lease_expiries_read(&lease_expiries_seen) < 0)
+		lease_expiries_seen = 0;
 	next_lease_ms = mono_ms() + LEASE_FEED_MS;
 
 	rc = g7615_hal_tx_on(fd);
@@ -640,13 +699,34 @@ int main(int argc, char **argv)
 
 		now = mono_ms();
 		if (now >= next_lease_ms) {
-			rc = lease_feed();
-			if (rc && !lease_warned) {
+			unsigned int expiries = 0;
+
+			if (lease_expiries_read(&expiries) == 0 &&
+			    expiries != lease_expiries_seen) {
 				fprintf(stderr,
-					"zte-g7615-oltd: WARNING TX lease feed failed: %s\n",
-					strerror(-rc));
-				lease_warned = 1;
+					"zte-g7615-oltd: kernel TX lease expiry detected (%u -> %u), resetting PON path\n",
+					lease_expiries_seen, expiries);
+				lease_expiries_seen = expiries;
+				rc = recover_after_lease_expiry();
+				if (rc) {
+					fprintf(stderr,
+						"zte-g7615-oltd: lease recovery failed: %s\n",
+						strerror(-rc));
+					stop_laser();
+					omci_olt_close(&g_ctx);
+					g7615_hal_close(fd);
+					return 1;
+				}
+				fprintf(stderr,
+					"zte-g7615-oltd: FPGA PON path reset, discovery active\n");
+				next_lease_ms = mono_ms() + LEASE_FEED_MS;
+				continue;
 			}
+			rc = lease_feed();
+			if (rc)
+				fprintf(stderr,
+					"zte-g7615-oltd: TX lease refresh failed: %s\n",
+					strerror(-rc));
 			next_lease_ms = now + LEASE_FEED_MS;
 		}
 		usleep(5000);
