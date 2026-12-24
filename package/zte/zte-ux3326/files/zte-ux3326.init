@@ -1,0 +1,35 @@
+#!/bin/sh /etc/rc.common
+# SPDX-License-Identifier: GPL-2.0-only
+
+START=96
+STOP=10
+
+PROG=/usr/sbin/zte-ux3326
+
+start() {
+	local enabled tx_on_boot
+
+	enabled="$(uci -q get zte_ux3326.main.enabled || echo 1)"
+	[ "$enabled" = "1" ] || return 0
+	[ -x "$PROG" ] || return 0
+
+	if ! "$PROG" init --quiet; then
+		logger -t zte-ux3326 -p daemon.warn "BOSA init failed"
+		return 0
+	fi
+
+	tx_on_boot="$(uci -q get zte_ux3326.main.tx_on_boot || echo 0)"
+	if [ "$tx_on_boot" = "1" ]; then
+		"$PROG" tx on --quiet >/dev/null 2>&1 || \
+			logger -t zte-ux3326 -p daemon.warn "tx_on_boot failed"
+	fi
+}
+
+stop() {
+	[ -x "$PROG" ] && "$PROG" tx off --quiet >/dev/null 2>&1 || true
+}
+
+reload() {
+	stop
+	start
+}
