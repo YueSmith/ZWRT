@@ -1,0 +1,45 @@
+From: ZWRT Engineering <dev@zwrt.local>
+Subject: [PATCH] net: zx279133: expose minimal FPGA fttr0 sysfs controls
+
+The shared FTTR FDB implementation is also used by the G7615 V1
+external FPGA data conduit.  Expose its existing fttr_onu_mask,
+fttr_flush_onu and fttr_fdb_count controls on that path without
+enabling ZX279201-specific ZCAM or hairpin controls.
+
+---
+--- a/drivers/net/ethernet/zte/zx279133-fttr.c
++++ b/drivers/net/ethernet/zte/zx279133-fttr.c
+@@ -2389,6 +2389,22 @@
+ 	unregister_netdev(ndev);
+ }
+ 
++/* Minimal, non-ZX201 sysfs surface for the external FPGA data conduit.
++ * The vendor-style controls used by zte-fttrd on ZX279201 (TX hardware
++ * queue, ZCAM isolation, ZX201 hairpin) do not exist here, but the shared
++ * FTTR FDB still supports ONU mask/flush and learned-entry reporting.
++ */
++static struct attribute *zx279133_fpga_fttr_attrs[] = {
++	&dev_attr_fttr_onu_mask.attr,
++	&dev_attr_fttr_flush_onu.attr,
++	&dev_attr_fttr_fdb_count.attr,
++	NULL,
++};
++
++static const struct attribute_group zx279133_fpga_fttr_attr_group = {
++	.attrs = zx279133_fpga_fttr_attrs,
++};
++
+ int zx279133_fpga_data_register(struct zx279133_eth *eth)
+ {
+ 	struct net_device *ndev;
+@@ -2427,6 +2443,10 @@
+ 	if (ret)
+ 		return ret;
+ 	rcu_assign_pointer(eth->fpga_data_ndev, ndev);
++	ret = devm_device_add_group(eth->dev, &zx279133_fpga_fttr_attr_group);
++	if (ret)
++		dev_warn(eth->dev,
++			 "failed to expose FPGA FTTR sysfs controls: %d\n", ret);
+ 	dev_info(eth->dev,
+ 		 "%s: G7615 external FPGA data netdev registered (XMAC0 hw_port 5, 0x0702 GEM)\n",
+ 		 ndev->name);

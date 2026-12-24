@@ -1,0 +1,36 @@
+#!/bin/sh /etc/rc.common
+# SPDX-License-Identifier: GPL-2.0-only
+
+START=97
+STOP=11
+USE_PROCD=1
+
+start_service() {
+	local enabled
+
+	enabled="$(uci -q get zte_g7615_oltd.main.enabled || echo 0)"
+	[ "$enabled" = "1" ] || return 0
+	[ -c /dev/peripheral ] || return 0
+	[ -d /sys/class/net/mini-olt ] || return 0
+	[ -d /sys/class/net/fttr0 ] || return 0
+
+	ip link set dev mini-olt up 2>/dev/null || true
+	ip link set dev fttr0 up 2>/dev/null || true
+
+	procd_open_instance
+	procd_set_param command /usr/sbin/zte-g7615-oltd
+	procd_set_param respawn 3600 5 5
+	procd_set_param stdout 1
+	procd_set_param stderr 1
+	procd_close_instance
+}
+
+stop_service() {
+	# procd sends SIGTERM first; the daemon switches the TX gate off.
+	# If it was stuck, the kernel TX lease also forces dtx_tx_cfg off.
+	return 0
+}
+
+service_triggers() {
+	procd_add_reload_trigger "zte_g7615_oltd"
+}

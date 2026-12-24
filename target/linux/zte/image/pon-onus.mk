@@ -118,6 +118,7 @@ define Device/zte_g7615
   DEVICE_PACKAGES += \
 	kmod-zte-g7615-fpga \
 	zte-g7615-fpga-firmware \
+	zte-g7615-oltd \
 	zte-ux3326 \
 	kmod-mt7915e \
 	kmod-mt7916-firmware \
