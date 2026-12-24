@@ -252,6 +252,17 @@
 &nppt {
 	label = "lan1";
 	phy-handle = <&rtl8221b>;
+	/*
+	 * G7615 V1 external FPGA FTTR conduit is XMAC0/XPCS0/UniSerDes
+	 * lane 0 (native hw_port 5); primary XMAC1 uses lane 1.
+	 */
+	phys = <&uni_serdes 1>, <&uni_serdes 0>;
+	phy-names = "serdes", "lan-serdes";
+	zte,fpga-miniolt;
+};
+
+&xpcs0 {
+	status = "okay";
 };
 
 &direct_ge_ports {

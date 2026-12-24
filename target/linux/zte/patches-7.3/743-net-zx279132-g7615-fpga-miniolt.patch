@@ -1,0 +1,1056 @@
+From: ZWRT Engineering <dev@zwrt.local>
+Subject: [PATCH] net: zx279132: add G7615 V1 external FPGA mini-OLT data path
+
+Bring up the ZTE ZXHN G7615 V1 external Xilinx FPGA downstream conduit
+on ZX279132 using XMAC0/XPCS0/UniSerDes lane 0 (native hw_port 5) and the
+vendor mini-OLT descriptor protocol:
+
+- Parse "zte,fpga-miniolt" plus the second UniSerDes PHY/XPCS0 handle
+  on &nppt and initialize lane 0/XPCS0/XMAC0 in 2500BASE-X, poll NPPT
+  global link bit 0 (0x84 BIT(0)), and tear it down symmetrically on
+  hardware unprepare.
+- Register the stock-equivalent "mini-olt" netdev (AF_PACKET 0x0701
+  control frames) on G7615 V1 and route its TX descriptors to hw_port 5
+  with metadata[4]=0x08070000 (queue 7 OMCI) unchanged payload.
+- Register a lightweight "fttr0" data netdev on hw_port 5: TX inserts
+  the 0x0702+GEM tag via the existing FDB lookup (default broadcast GEM
+  0x0ffe); RX classifies FPGA frames (descriptor metadata[1] low16 0x0702
+  / 0x0701 plus EtherType fallback), uses GEM from metadata[0] high16 or
+  strips a 0x0702 tag, learns SA+VID->GEM into the shared FTTR FDB, and
+  avoids all ZX201 PPU/ZFP/ZCAM writes on G7615 V1.
+
+Signed-off-by: ZWRT Engineering <dev@zwrt.local>
+---
+--- a/drivers/net/ethernet/zte/zx279133.h
++++ b/drivers/net/ethernet/zte/zx279133.h
+@@ -1441,6 +1441,9 @@
+ 	bool zx201_tagging;
+ 	bool companion_miniolt;
+ 	bool companion_fttr;
++	bool fpga_miniolt;
++	bool fpga_serdes_powered;
++	bool fpga_link_up;
+ 	bool fttr_enabled;
+ 	bool fttr_ndev_up;
+ 	bool fttr_hairpin_en;
+@@ -1500,6 +1503,7 @@
+ 	struct net_device __rcu *companion_lan_ndev;
+ 	int companion_lan_speed;
+ 	struct net_device __rcu *companion_fttr_ndev;
++	struct net_device __rcu *fpga_data_ndev;
+ 	spinlock_t fttr_fdb_lock;
+ 	struct mutex fttr_isolate_lock;
+ 	struct mutex fttr_up_lock;
+@@ -1604,6 +1608,9 @@
+ 	struct phy *serdes;
+ 	struct dw_xpcs *xpcs;
+ 	struct mdio_device *xpcs_mdiodev;
++	struct phy *fpga_serdes;
++	struct dw_xpcs *fpga_xpcs;
++	struct mdio_device *fpga_xpcs_mdiodev;
+ 	struct phylink_config phylink_config;
+ 	struct phylink *phylink;
+ 	phy_interface_t host_interface;
+@@ -2330,6 +2337,9 @@
+ void zx279133_miniolt_update_carrier(struct zx279133_eth *eth);
+ int zx279133_miniolt_register(struct zx279133_eth *eth);
+ int zx279133_companion_lan_register(struct zx279133_eth *eth);
++int zx279133_fpga_data_register(struct zx279133_eth *eth);
++int zx279133_fpga_port_prepare(struct zx279133_eth *eth);
++void zx279133_fpga_port_unprepare(struct zx279133_eth *eth);
+ netdev_tx_t zx279133_start_xmit_common(struct sk_buff *skb,
+ 				       struct net_device *hw_ndev,
+ 				       struct net_device *ndev);
+--- a/drivers/net/ethernet/zte/zx279133-mac.c
++++ b/drivers/net/ethernet/zte/zx279133-mac.c
+@@ -3,6 +3,7 @@
+ #include <linux/bitfield.h>
+ #include <linux/delay.h>
+ #include <linux/io.h>
++#include <linux/iopoll.h>
+ #include <linux/mdio.h>
+ #include <linux/mii.h>
+ #include <linux/pcs/pcs-xpcs.h>
+@@ -12,30 +13,54 @@
+ 
+ #include "zx279133.h"
+ 
++static inline u32 zx279133_xmac_base_idx(unsigned int idx)
++{
++	return idx ? ZX279133_XMAC1_BASE : ZX279133_XMAC0_BASE;
++}
++
++static inline u32 zx279133_xmac_reset_mask_idx(unsigned int idx)
++{
++	return idx ? BIT(11) : BIT(10);
++}
++
++static inline u32 zx279133_xmac_sopc_ready_reg_idx(unsigned int idx)
++{
++	return idx ? 0x342a8 : 0x342a4;
++}
++
++static inline u32 zx279133_xmac_sopc_send_reg_idx(unsigned int idx)
++{
++	return idx ? 0x342c4 : 0x342c0;
++}
++
++static inline u32 zx279133_xmac_sopc_duplex_mask_idx(unsigned int idx)
++{
++	return idx ? BIT(5) : BIT(4);
++}
++
+ static inline u32 zx279133_xmac_base(struct zx279133_eth *eth)
+ {
+-	return eth->primary_xmac_index == 0 ? ZX279133_XMAC0_BASE :
+-					      ZX279133_XMAC1_BASE;
++	return zx279133_xmac_base_idx(eth->primary_xmac_index);
+ }
+ 
+ static inline u32 zx279133_xmac_reset_mask(struct zx279133_eth *eth)
+ {
+-	return eth->primary_xmac_index == 0 ? BIT(10) : BIT(11);
++	return zx279133_xmac_reset_mask_idx(eth->primary_xmac_index);
+ }
+ 
+ static inline u32 zx279133_xmac_sopc_ready_reg(struct zx279133_eth *eth)
+ {
+-	return eth->primary_xmac_index == 0 ? 0x342a4 : 0x342a8;
++	return zx279133_xmac_sopc_ready_reg_idx(eth->primary_xmac_index);
+ }
+ 
+ static inline u32 zx279133_xmac_sopc_send_reg(struct zx279133_eth *eth)
+ {
+-	return eth->primary_xmac_index == 0 ? 0x342c0 : 0x342c4;
++	return zx279133_xmac_sopc_send_reg_idx(eth->primary_xmac_index);
+ }
+ 
+ static inline u32 zx279133_xmac_sopc_duplex_mask(struct zx279133_eth *eth)
+ {
+-	return eth->primary_xmac_index == 0 ? BIT(4) : BIT(5);
++	return zx279133_xmac_sopc_duplex_mask_idx(eth->primary_xmac_index);
+ }
+ 
+ static struct phylink_pcs *
+@@ -53,9 +78,10 @@
+ 	return xpcs_to_phylink_pcs(eth->xpcs);
+ }
+ 
+-void zx279133_xmac_set_enabled(struct zx279133_eth *eth, bool enabled)
++static void zx279133_xmac_set_enabled_idx(struct zx279133_eth *eth,
++					  unsigned int idx, bool enabled)
+ {
+-	void __iomem *xmac = eth->base + zx279133_xmac_base(eth);
++	void __iomem *xmac = eth->base + zx279133_xmac_base_idx(idx);
+ 	u32 value;
+ 
+ 	value = readl(xmac + ZX279133_XMAC_RX_CTRL);
+@@ -69,6 +95,11 @@
+ 	       xmac + ZX279133_XMAC_TX_CTRL);
+ }
+ 
++void zx279133_xmac_set_enabled(struct zx279133_eth *eth, bool enabled)
++{
++	zx279133_xmac_set_enabled_idx(eth, eth->primary_xmac_index, enabled);
++}
++
+ /*
+  * Vendor-Linux XPCS SGMII bring-up for ZX279133, recovered from
+  * xpcs_1g_mode_conf() and xpcs_auto_negotiation_conf_in_sgmii_mode() in
+@@ -104,47 +135,71 @@
+  * ZX279133 MDIO controller by mistake; those C45 writes never reached the
+  * 0x1b000000 window. mdiodev_c45_* hits pcs-xpcs-plat's direct MMIO path.
+  */
++static int zx279133_xpcs_dev_read(struct mdio_device *mdiodev, int devad,
++				  int reg)
++{
++	return mdiodev_c45_read(mdiodev, devad, reg);
++}
++
++static int zx279133_xpcs_dev_write(struct mdio_device *mdiodev, int devad,
++				   int reg, u16 val)
++{
++	return mdiodev_c45_write(mdiodev, devad, reg, val);
++}
++
++static int zx279133_xpcs_dev_modify(struct mdio_device *mdiodev, int devad,
++				    int reg, u16 mask, u16 set)
++{
++	return mdiodev_c45_modify(mdiodev, devad, reg, mask, set);
++}
++
+ static int zx279133_xpcs_read(struct zx279133_eth *eth, int devad, int reg)
+ {
+-	return mdiodev_c45_read(eth->xpcs_mdiodev, devad, reg);
++	return zx279133_xpcs_dev_read(eth->xpcs_mdiodev, devad, reg);
+ }
+ 
+ static int zx279133_xpcs_write(struct zx279133_eth *eth, int devad, int reg,
+ 			       u16 val)
+ {
+-	return mdiodev_c45_write(eth->xpcs_mdiodev, devad, reg, val);
++	return zx279133_xpcs_dev_write(eth->xpcs_mdiodev, devad, reg, val);
+ }
+ 
+ static int zx279133_xpcs_modify(struct zx279133_eth *eth, int devad, int reg,
+ 				u16 mask, u16 set)
+ {
+-	return mdiodev_c45_modify(eth->xpcs_mdiodev, devad, reg, mask, set);
++	return zx279133_xpcs_dev_modify(eth->xpcs_mdiodev, devad, reg,
++					mask, set);
+ }
+ 
+-static int zx279133_xpcs_init(struct zx279133_eth *eth)
++static int zx279133_xpcs_init_dev(struct mdio_device *mdiodev)
+ {
+ 	int val;
+ 	int ret;
+ 
+-	ret = read_poll_timeout(zx279133_xpcs_read, val,
++	ret = read_poll_timeout(zx279133_xpcs_dev_read, val,
+ 				val < 0 || !(val & BIT(15)), 859, 859 * 400,
+-				false, eth, MDIO_MMD_PCS, MII_BMCR);
++				false, mdiodev, MDIO_MMD_PCS, MII_BMCR);
+ 	if (ret)
+ 		return ret;
+ 	if (val < 0)
+ 		return val;
+ 
+-	ret = read_poll_timeout(zx279133_xpcs_read, val,
++	ret = read_poll_timeout(zx279133_xpcs_dev_read, val,
+ 				val < 0 || !(val & BIT(15)), 859, 859 * 400,
+-				false, eth, MDIO_MMD_VEND2, MII_BMCR);
++				false, mdiodev, MDIO_MMD_VEND2, MII_BMCR);
+ 	if (ret)
+ 		return ret;
+ 	if (val < 0)
+ 		return val;
+ 
+-	return zx279133_xpcs_modify(eth, MDIO_MMD_VEND2,
+-				      ZX279133_XPCS_VR_MII_AN_CTRL,
+-				      BIT(3) | BIT(8), 0);
++	return zx279133_xpcs_dev_modify(mdiodev, MDIO_MMD_VEND2,
++					ZX279133_XPCS_VR_MII_AN_CTRL,
++					BIT(3) | BIT(8), 0);
++}
++
++static int zx279133_xpcs_init(struct zx279133_eth *eth)
++{
++	return zx279133_xpcs_init_dev(eth->xpcs_mdiodev);
+ }
+ 
+ static int zx279133_xpcs_apply_sgmii_vend2(struct zx279133_eth *eth,
+@@ -324,12 +379,13 @@
+ 				     BMCR_SPEED1000 | BMCR_FULLDPLX);
+ }
+ 
+-static int zx279133_xpcs_2500basex_quirk(struct zx279133_eth *eth)
++static int zx279133_xpcs_2500basex_quirk_dev(struct mdio_device *mdiodev,
++					     bool is_zx279132)
+ {
+ 	int val;
+ 	int ret;
+ 
+-	ret = zx279133_xpcs_init(eth);
++	ret = zx279133_xpcs_init_dev(mdiodev);
+ 	if (ret)
+ 		return ret;
+ 
+@@ -338,23 +394,23 @@
+ 	 * clear any previous SGMII or xpcs_config_2500basex() 2G5_EN state
+ 	 * before programming PCS type 0xe and pulsing PMA low power.
+ 	 */
+-	ret = zx279133_xpcs_modify(eth, MDIO_MMD_VEND2, MII_BMCR,
++	ret = zx279133_xpcs_dev_modify(mdiodev, MDIO_MMD_VEND2, MII_BMCR,
+ 				   BMCR_ANENABLE, 0);
+ 	if (ret)
+ 		return ret;
+-	ret = zx279133_xpcs_modify(eth, MDIO_MMD_VEND2,
++	ret = zx279133_xpcs_dev_modify(mdiodev, MDIO_MMD_VEND2,
+ 				   ZX279133_XPCS_VR_MII_AN_CTRL,
+ 				   ZX279133_XPCS_AN_INTR_EN |
+ 				   ZX279133_XPCS_SGMII_LINK_STS, 0);
+ 	if (ret)
+ 		return ret;
+-	ret = zx279133_xpcs_modify(eth, MDIO_MMD_VEND2,
++	ret = zx279133_xpcs_dev_modify(mdiodev, MDIO_MMD_VEND2,
+ 				   ZX279133_XPCS_VR_MII_DIG_CTRL1,
+ 				   ZX279133_XPCS_MAC_AUTO_SW |
+ 				   ZX279133_XPCS_2G5_EN, 0);
+ 	if (ret)
+ 		return ret;
+-	ret = zx279133_xpcs_modify(eth, MDIO_MMD_PCS,
++	ret = zx279133_xpcs_dev_modify(mdiodev, MDIO_MMD_PCS,
+ 				   ZX279133_XPCS_VR_XS_PCS_DIG_CTRL1,
+ 				   ZX279133_XPCS_2G5_EN, 0);
+ 	if (ret)
+@@ -365,63 +421,72 @@
+ 	 * PMA low power. The fixed VEND2 image is the live vendor-Linux
+ 	 * 2.5G state after the mode-3-to-mode-4 transition.
+ 	 */
+-	ret = zx279133_xpcs_write(eth, MDIO_MMD_PCS, 7, 0x0e);
++	ret = zx279133_xpcs_dev_write(mdiodev, MDIO_MMD_PCS, 7, 0x0e);
+ 	if (ret)
+ 		return ret;
+-	ret = zx279133_xpcs_modify(eth, MDIO_MMD_PMAPMD, MII_BMCR,
++	ret = zx279133_xpcs_dev_modify(mdiodev, MDIO_MMD_PMAPMD, MII_BMCR,
+ 				   ZX279133_XPCS_SPEED_SEL, 0);
+ 	if (ret)
+ 		return ret;
+-	ret = zx279133_xpcs_modify(eth, MDIO_MMD_PMAPMD, MII_BMCR,
++	ret = zx279133_xpcs_dev_modify(mdiodev, MDIO_MMD_PMAPMD, MII_BMCR,
+ 				   ZX279133_XPCS_LOW_POWER,
+ 				   ZX279133_XPCS_LOW_POWER);
+ 	if (ret)
+ 		return ret;
+ 	usleep_range(859, 959);
+-	ret = zx279133_xpcs_modify(eth, MDIO_MMD_PMAPMD, MII_BMCR,
++	ret = zx279133_xpcs_dev_modify(mdiodev, MDIO_MMD_PMAPMD, MII_BMCR,
+ 				   ZX279133_XPCS_LOW_POWER, 0);
+ 	if (ret)
+ 		return ret;
+ 
+-	read_poll_timeout(zx279133_xpcs_read, val,
++	read_poll_timeout(zx279133_xpcs_dev_read, val,
+ 			  val < 0 ||
+ 			  FIELD_GET(ZX279133_XPCS_PSEQ_MASK, val) ==
+ 			  ZX279133_XPCS_PSEQ_IDLE,
+-			  859, 20000, false, eth, MDIO_MMD_PCS,
++			  859, 20000, false, mdiodev, MDIO_MMD_PCS,
+ 			  ZX279133_XPCS_VR_XS_PCS_DIG_STS);
+ 	if (val < 0)
+ 		return val;
+ 
+-	ret = zx279133_xpcs_modify(eth, MDIO_MMD_VEND2, MII_BMCR,
++	ret = zx279133_xpcs_dev_modify(mdiodev, MDIO_MMD_VEND2, MII_BMCR,
+ 				   BMCR_ANENABLE | BMCR_SPEED1000 | BMCR_SPEED100 |
+ 				   BMCR_FULLDPLX,
+ 				   BMCR_SPEED1000 | BMCR_FULLDPLX);
+ 	if (ret)
+ 		return ret;
+-	ret = zx279133_xpcs_modify(eth, MDIO_MMD_VEND2,
++	ret = zx279133_xpcs_dev_modify(mdiodev, MDIO_MMD_VEND2,
+ 				   ZX279133_XPCS_VR_MII_DIG_CTRL1,
+ 				   ZX279133_XPCS_MAC_AUTO_SW |
+ 				   ZX279133_XPCS_2G5_EN | BIT(13), BIT(13));
+ 	if (ret)
+ 		return ret;
+ 
+-	return zx279133_xpcs_modify(eth, MDIO_MMD_VEND2,
++	return zx279133_xpcs_dev_modify(mdiodev, MDIO_MMD_VEND2,
+ 				    ZX279133_XPCS_VR_MII_AN_CTRL,
+ 				    ZX279133_XPCS_AN_INTR_EN |
+ 				    ZX279133_XPCS_SGMII_LINK_STS |
+ 				    ZX279133_XPCS_PCS_MODE_MASK,
+-				    eth->is_zx279132 ? 0 :
++				    is_zx279132 ? 0 :
+ 				    FIELD_PREP(ZX279133_XPCS_PCS_MODE_MASK, 2));
+ }
+ 
+-int zx279133_xpcs_set_bypass(struct zx279133_eth *eth, bool enabled)
++
++static int zx279133_xpcs_2500basex_quirk(struct zx279133_eth *eth)
++{
++	return zx279133_xpcs_2500basex_quirk_dev(eth->xpcs_mdiodev,
++						 eth->is_zx279132);
++}
++
++static int zx279133_xpcs_set_bypass_dev(struct mdio_device *mdiodev,
++					bool enabled, bool is_zx279132)
+ {
+ 	int value;
+ 
+-	if (eth->is_zx279132)
++	if (is_zx279132)
+ 		enabled = false;
+ 
+-	value = zx279133_xpcs_read(eth, MDIO_MMD_PCS, ZX279133_XPCS_BYPASS_REG);
++	value = zx279133_xpcs_dev_read(mdiodev, MDIO_MMD_PCS,
++				      ZX279133_XPCS_BYPASS_REG);
+ 	if (value < 0)
+ 		return value;
+ 
+@@ -430,8 +495,14 @@
+ 	else
+ 		value &= ~ZX279133_XPCS_BYPASS_EN;
+ 
+-	return zx279133_xpcs_write(eth, MDIO_MMD_PCS,
+-				     ZX279133_XPCS_BYPASS_REG, value);
++	return zx279133_xpcs_dev_write(mdiodev, MDIO_MMD_PCS,
++				      ZX279133_XPCS_BYPASS_REG, value);
++}
++
++int zx279133_xpcs_set_bypass(struct zx279133_eth *eth, bool enabled)
++{
++	return zx279133_xpcs_set_bypass_dev(eth->xpcs_mdiodev, enabled,
++					    eth->is_zx279132);
+ }
+ 
+ static inline bool zx279133_is_xmac1_10gbaser(const struct zx279133_eth *eth,
+@@ -608,10 +679,10 @@
+ 	}
+ }
+ 
+-static void zx279133_xmac_program(struct zx279133_eth *eth, u32 speed_code,
+-				  int duplex)
++static void zx279133_xmac_program_idx(struct zx279133_eth *eth,
++				      unsigned int idx, u32 speed_code, int duplex)
+ {
+-	void __iomem *xmac = eth->base + zx279133_xmac_base(eth);
++	void __iomem *xmac = eth->base + zx279133_xmac_base_idx(idx);
+ 	u32 value;
+ 
+ 	writel(0x00010000, xmac + ZX279133_XMAC_TX_CTRL);
+@@ -636,6 +707,13 @@
+ 	writel(value | BIT(9), xmac + ZX279133_XMAC_MISC_CFG);
+ }
+ 
++static void zx279133_xmac_program(struct zx279133_eth *eth, u32 speed_code,
++				  int duplex)
++{
++	zx279133_xmac_program_idx(eth, eth->primary_xmac_index, speed_code,
++				  duplex);
++}
++
+ /*
+  * Vendor xmac_flow_send_ctrl_set(): TFE (id 34, +0x1c0 bit1) honors
+  * received pause; PT (id 35, +0x1c0[31:16]) is pause_time; RX_FLOW
+@@ -685,6 +763,18 @@
+ 		zx279133_xmac_stats_start(eth);
+ }
+ 
++static void zx279133_xmac_reset_idx(struct zx279133_eth *eth, unsigned int idx)
++{
++	void __iomem *reset = eth->base + ZX279133_SYS_SOFT_RESET;
++	u32 mask = zx279133_xmac_reset_mask_idx(idx);
++	u32 value;
++
++	value = readl(reset);
++	writel(value & ~mask, reset);
++	usleep_range(1718, 1818);
++	writel(value | mask, reset);
++}
++
+ static int zx279133_xpcs_10gbaser_quirk(struct zx279133_eth *eth)
+ {
+ 	int control;
+@@ -1241,6 +1331,150 @@
+ 	return 0;
+ }
+ 
++int zx279133_fpga_port_prepare(struct zx279133_eth *eth)
++{
++	u32 gate, value = 0;
++	int ret, poll_ret;
++
++	if (!eth->fpga_miniolt || !eth->fpga_serdes ||
++	    !eth->fpga_xpcs_mdiodev)
++		return -ENODEV;
++
++	WRITE_ONCE(eth->fpga_link_up, false);
++	if (eth->fpga_serdes_powered) {
++		ret = phy_power_off(eth->fpga_serdes);
++		if (ret)
++			return ret;
++		eth->fpga_serdes_powered = false;
++	}
++
++	ret = phy_set_mode_ext(eth->fpga_serdes, PHY_MODE_ETHERNET,
++			       PHY_INTERFACE_MODE_2500BASEX);
++	if (ret)
++		return ret;
++	ret = phy_power_on(eth->fpga_serdes);
++	if (ret)
++		return ret;
++	eth->fpga_serdes_powered = true;
++	usleep_range(2000, 2500);
++
++	ret = zx279133_direct_port_bringup(eth, 5);
++	if (ret) {
++		dev_err(eth->dev,
++			"G7615 FPGA PPU port 5 bring-up failed: %d\n", ret);
++		goto err_power_off;
++	}
++
++	zx279133_xmac_set_enabled_idx(eth, 0, false);
++	gate = zx279133_nppt_gate_get(eth, BIT(4));
++	writel(0, eth->base + zx279133_xmac_sopc_send_reg_idx(0));
++
++	ret = zx279133_xpcs_init_dev(eth->fpga_xpcs_mdiodev);
++	if (ret)
++		goto out_restore_gate;
++	zx279133_xmac_reset_idx(eth, 0);
++	ret = zx279133_xpcs_2500basex_quirk_dev(eth->fpga_xpcs_mdiodev,
++						true);
++	if (ret)
++		goto out_restore_gate;
++	ret = zx279133_xpcs_set_bypass_dev(eth->fpga_xpcs_mdiodev, false,
++					   true);
++	if (ret)
++		goto out_restore_gate;
++
++	zx279133_xmac_program_idx(eth, 0, 6, DUPLEX_FULL);
++	value = readl(eth->base + 0x343f0);
++	writel(value & ~zx279133_xmac_sopc_duplex_mask_idx(0),
++	       eth->base + 0x343f0);
++
++	poll_ret = readl_poll_timeout(
++		eth->base + zx279133_xmac_sopc_ready_reg_idx(0), value,
++		value & BIT(0), 100, 10000);
++	if (poll_ret)
++		dev_warn(eth->dev,
++			 "G7615 FPGA XMAC0 SOPC clear-ready timeout (0x342a4=0x%08x)\n",
++			 value);
++	usleep_range(4295, 4395);
++	writel(1, eth->base + zx279133_xmac_sopc_send_reg_idx(0));
++	zx279133_xmac_set_enabled_idx(eth, 0, true);
++	ret = 0;
++
++out_restore_gate:
++	zx279133_nppt_gate_put(eth, gate);
++	if (ret)
++		goto err_power_off;
++
++	/* Poll the XMAC0 NPPT global link bit (shared 0x84 BIT(0)). */
++	readl_poll_timeout(eth->base + 0x84, value, value & BIT(0), 1000,
++			   100000);
++	if (!(value & BIT(0))) {
++		dev_warn(eth->dev,
++			 "G7615 FPGA XMAC0 link down (0x84=%#x xpcs_vend2_bmcr=%#x dig1=%#x an_ctrl=%#x an_sts=%#x); retrying SerDes power cycle\n",
++			 value,
++			 zx279133_xpcs_dev_read(eth->fpga_xpcs_mdiodev,
++						MDIO_MMD_VEND2, MII_BMCR),
++			 zx279133_xpcs_dev_read(eth->fpga_xpcs_mdiodev,
++						MDIO_MMD_VEND2,
++						ZX279133_XPCS_VR_MII_DIG_CTRL1),
++			 zx279133_xpcs_dev_read(eth->fpga_xpcs_mdiodev,
++						MDIO_MMD_VEND2,
++						ZX279133_XPCS_VR_MII_AN_CTRL),
++			 zx279133_xpcs_dev_read(eth->fpga_xpcs_mdiodev,
++						MDIO_MMD_VEND2,
++						ZX279133_XPCS_VR_MII_AN_INTR_STS));
++		/* One recovery attempt after an XMAC0/XPCS0 link timeout. */
++		if (eth->fpga_serdes_powered) {
++			ret = phy_power_off(eth->fpga_serdes);
++			if (ret) {
++				eth->fpga_serdes_powered = true;
++				return ret;
++			}
++			eth->fpga_serdes_powered = false;
++			ret = phy_power_on(eth->fpga_serdes);
++			if (ret)
++				return ret;
++			eth->fpga_serdes_powered = true;
++			usleep_range(2000, 2500);
++			readl_poll_timeout(eth->base + 0x84, value,
++					   value & BIT(0), 1000, 100000);
++		}
++	}
++	WRITE_ONCE(eth->fpga_link_up, !!(value & BIT(0)));
++	if (eth->fpga_link_up)
++		dev_info(eth->dev,
++			 "G7615 FPGA XMAC0 2500Base-X link up (0x84=%#x)\n",
++			 value);
++	else
++		dev_warn(eth->dev,
++			 "G7615 FPGA XMAC0 2500Base-X link still down (0x84=%#x)\n",
++			 value);
++	return 0;
++
++err_power_off:
++	if (eth->fpga_serdes_powered) {
++		(void)phy_power_off(eth->fpga_serdes);
++		eth->fpga_serdes_powered = false;
++	}
++	return ret;
++}
++
++void zx279133_fpga_port_unprepare(struct zx279133_eth *eth)
++{
++	if (!eth->fpga_miniolt)
++		return;
++
++	zx279133_xmac_set_enabled_idx(eth, 0, false);
++	WRITE_ONCE(eth->fpga_link_up, false);
++	if (eth->fpga_serdes_powered) {
++		if (phy_power_off(eth->fpga_serdes))
++			dev_warn(eth->dev,
++				 "failed to power off G7615 FPGA Uni SerDes lane 0\n");
++		else
++			eth->fpga_serdes_powered = false;
++	}
++	zx279133_miniolt_update_carrier(eth);
++}
++
+ const struct phylink_mac_ops zx279133_phylink_ops = {
+ 	.mac_select_pcs = zx279133_mac_select_pcs,
+ 	.mac_prepare = zx279133_mac_prepare,
+--- a/drivers/net/ethernet/zte/zx279133-main.c
++++ b/drivers/net/ethernet/zte/zx279133-main.c
+@@ -307,6 +307,14 @@
+ 		}
+ 		mutex_unlock(&eth->xmac_lock);
+ 	}
++	if (eth->fpga_miniolt) {
++		ret = zx279133_fpga_port_prepare(eth);
++		if (ret)
++			dev_err(eth->dev,
++				"G7615 external FPGA XMAC0 bring-up failed: %d\n",
++				ret);
++		zx279133_miniolt_update_carrier(eth);
++	}
+ 	zx279133_xmac_stats_start(eth);
+ 	zx279133_ptp_start(eth);
+ 	ret = zx279133_usb_on_hw_prepare_locked(eth);
+@@ -352,6 +360,8 @@
+ 	if (READ_ONCE(eth->ppu_sqm_ext_active))
+ 		(void)zx279133_ppu_sqm_hooks_set(eth, false);
+ 	zx279133_qos_stop(eth);
++	if (eth->fpga_miniolt)
++		zx279133_fpga_port_unprepare(eth);
+ 	if (eth->xpcs_runtime_held)
+ 		zx279133_xpcs_set_bypass(eth, false);
+ 	ret = phy_power_off(eth->serdes);
+@@ -2483,6 +2493,9 @@
+ 		of_property_read_bool(dev->of_node, "zte,companion-miniolt");
+ 	eth->companion_fttr = eth->zx201_tagging &&
+ 		of_property_read_bool(dev->of_node, "zte,companion-fttr");
++	if (eth->is_zx279132 && eth->multi_port_mode)
++		eth->fpga_miniolt =
++			of_property_read_bool(dev->of_node, "zte,fpga-miniolt");
+ 	for (i = 0; i < ARRAY_SIZE(eth->phys_ports); i++)
+ 		zx279133_netdev_stats_init(&eth->phys_ports[i].stats);
+ 	zx279133_netdev_stats_init(&eth->pon_stats);
+@@ -2766,6 +2779,48 @@
+ 	if (ret)
+ 		return ret;
+ 
++	if (eth->fpga_miniolt) {
++		struct device_node *fpga_pcs_np;
++
++		eth->fpga_serdes = devm_phy_get(dev, "lan-serdes");
++		if (IS_ERR(eth->fpga_serdes))
++			return dev_err_probe(dev, PTR_ERR(eth->fpga_serdes),
++					     "failed to get XMAC0 Uni SerDes PHY\n");
++
++		fpga_pcs_np = of_parse_phandle(dev->of_node,
++					       "zte,lan-pcs-handle", 0);
++		if (!fpga_pcs_np)
++			return dev_err_probe(dev, -ENODEV,
++					     "XMAC0 XPCS phandle is missing\n");
++
++		eth->fpga_xpcs_mdiodev =
++			fwnode_mdio_find_device(of_fwnode_handle(fpga_pcs_np));
++		if (!eth->fpga_xpcs_mdiodev) {
++			of_node_put(fpga_pcs_np);
++			return dev_err_probe(dev, -EPROBE_DEFER,
++					     "XMAC0 XPCS MDIO device is unavailable\n");
++		}
++
++		ret = devm_add_action_or_reset(dev, zx279133_mdio_device_put,
++					       eth->fpga_xpcs_mdiodev);
++		if (ret) {
++			of_node_put(fpga_pcs_np);
++			return ret;
++		}
++
++		eth->fpga_xpcs =
++			xpcs_create_fwnode(of_fwnode_handle(fpga_pcs_np));
++		of_node_put(fpga_pcs_np);
++		if (IS_ERR(eth->fpga_xpcs))
++			return dev_err_probe(dev, PTR_ERR(eth->fpga_xpcs),
++					     "failed to create XMAC0 XPCS handle\n");
++
++		ret = devm_add_action_or_reset(dev, zx279133_xpcs_destroy,
++					       eth->fpga_xpcs);
++		if (ret)
++			return ret;
++	}
++
+ 	ret = device_get_phy_mode(dev);
+ 	if (ret < 0)
+ 		return dev_err_probe(dev, ret,
+@@ -3080,6 +3135,11 @@
+ 		return dev_err_probe(dev, ret,
+ 				     "failed to register companion mini-OLT netdev\n");
+ 
++	ret = zx279133_fpga_data_register(eth);
++	if (ret)
++		return dev_err_probe(dev, ret,
++				     "failed to register external FPGA data netdev\n");
++
+ 	ret = zx279133_companion_fttr_register(eth);
+ 	if (ret)
+ 		return dev_err_probe(dev, ret,
+--- a/drivers/net/ethernet/zte/zx279133-netdev.c
++++ b/drivers/net/ethernet/zte/zx279133-netdev.c
+@@ -171,6 +171,9 @@
+ 		cdev = rcu_dereference(eth->companion_fttr_ndev);
+ 		if (cdev && netif_running(cdev))
+ 			netif_tx_disable(cdev);
++		cdev = rcu_dereference(eth->fpga_data_ndev);
++		if (cdev && netif_running(cdev))
++			netif_tx_disable(cdev);
+ 		rcu_read_unlock();
+ 	}
+ 	{
+@@ -217,6 +220,9 @@
+ 		miniolt = rcu_dereference(eth->companion_fttr_ndev);
+ 		if (miniolt && netif_running(miniolt))
+ 			netif_tx_wake_all_queues(miniolt);
++		miniolt = rcu_dereference(eth->fpga_data_ndev);
++		if (miniolt && netif_running(miniolt))
++			netif_tx_wake_all_queues(miniolt);
+ 		rcu_read_unlock();
+ 	}
+ 	if ((eth->datapath_users & ZX279133_DATAPATH_USER_LAN) &&
+@@ -521,17 +527,25 @@
+ 	if (unlikely(READ_ONCE(eth->l2br_active_count) > 0))
+ 		zx279133_nppt_l2br_observe_skb(eth, ndev, skb);
+ 	{
+-		bool is_miniolt_tx = eth->zx201_tagging &&
++		bool fpga_miniolt_tx = eth->fpga_miniolt &&
+ 			ndev == rcu_access_pointer(eth->miniolt_ndev);
++		bool fpga_data_tx = eth->fpga_miniolt &&
++			ndev == rcu_access_pointer(eth->fpga_data_ndev);
++		bool is_miniolt_tx = (eth->zx201_tagging &&
++			ndev == rcu_access_pointer(eth->miniolt_ndev)) ||
++			fpga_miniolt_tx;
+ 		bool is_comp_lan_tx = eth->zx201_tagging &&
+ 			ndev == rcu_access_pointer(eth->companion_lan_ndev);
+-		bool is_comp_fttr_tx = eth->zx201_tagging &&
+-			ndev == rcu_access_pointer(eth->companion_fttr_ndev);
+-		unsigned int min_len = (eth->zx201_tagging &&
+-					(ndev == eth->ndev || is_miniolt_tx ||
+-					 is_comp_lan_tx || is_comp_fttr_tx)) ?
+-				       ETH_ZLEN + ZX279133_ZX201_TAG_LEN :
+-				       ETH_ZLEN;
++		bool is_comp_fttr_tx = (eth->zx201_tagging &&
++			ndev == rcu_access_pointer(eth->companion_fttr_ndev)) ||
++			fpga_data_tx;
++		unsigned int min_len =
++			((eth->zx201_tagging &&
++			  (ndev == eth->ndev || is_miniolt_tx ||
++			   is_comp_lan_tx || is_comp_fttr_tx)) ||
++			 (eth->fpga_miniolt &&
++			  (fpga_miniolt_tx || fpga_data_tx))) ?
++			ETH_ZLEN + ZX279133_ZX201_TAG_LEN : ETH_ZLEN;
+ 
+ 		/* The PPU derives the L4 insertion offset from the descriptor.
+ 		 * Insert the private 0x0703 tag first so network/transport
+@@ -572,11 +586,19 @@
+ 		}
+ 	}
+ 	if (eth->multi_port_mode) {
+-		if (ndev == eth->ndev ||
+-		    (eth->zx201_tagging &&
+-		     (ndev == rcu_access_pointer(eth->miniolt_ndev) ||
+-		      ndev == rcu_access_pointer(eth->companion_lan_ndev) ||
+-		      ndev == rcu_access_pointer(eth->companion_fttr_ndev)))) {
++		if (ndev == eth->ndev) {
++			tx_port = eth->primary_hw_port;
++		} else if (eth->fpga_miniolt &&
++			   (ndev == rcu_access_pointer(eth->miniolt_ndev) ||
++			    ndev == rcu_access_pointer(eth->fpga_data_ndev))) {
++			/* G7615 V1 external FPGA conduit is XMAC0 / XPCS0 /
++			 * UniSerDes lane 0, native multi-port hw_port 5.
++			 */
++			tx_port = 5;
++		} else if (eth->zx201_tagging &&
++			   (ndev == rcu_access_pointer(eth->miniolt_ndev) ||
++			    ndev == rcu_access_pointer(eth->companion_lan_ndev) ||
++			    ndev == rcu_access_pointer(eth->companion_fttr_ndev))) {
+ 			tx_port = eth->primary_hw_port;
+ 		} else if (is_pon_tx) {
+ 			tx_port = 6;
+@@ -711,8 +733,16 @@
+ 					qid = 0U;
+ 			}
+ 		}
+-		if (eth->zx201_tagging &&
++		if (eth->fpga_miniolt &&
+ 		    ndev == rcu_access_pointer(eth->miniolt_ndev))
++			desc->metadata[4] =
++				cpu_to_le32(ZX279133_FTTR_OMCI_TX_CTRL);
++		else if (eth->fpga_miniolt &&
++			 ndev == rcu_access_pointer(eth->fpga_data_ndev))
++			desc->metadata[4] = cpu_to_le32(0x08000000U |
++				((u32)(qid & 0x7U) << 16));
++		else if (eth->zx201_tagging &&
++			 ndev == rcu_access_pointer(eth->miniolt_ndev))
+ 			desc->metadata[4] = cpu_to_le32(
+ 				READ_ONCE(eth->fttr_omci_sp) ?
+ 				ZX279133_FTTR_OMCI_TX_CTRL :
+@@ -2281,8 +2311,19 @@
+ 	rcu_read_lock();
+ 	miniolt = rcu_dereference(eth->miniolt_ndev);
+ 	if (miniolt) {
+-		if (READ_ONCE(eth->primary_link_up) &&
+-		    netif_running(eth->ndev) && READ_ONCE(eth->fttr_enabled))
++		bool up = eth->fpga_miniolt ?
++			READ_ONCE(eth->fpga_link_up) :
++			(READ_ONCE(eth->primary_link_up) &&
++			 READ_ONCE(eth->fttr_enabled));
++
++		if (up && netif_running(eth->ndev))
++			netif_carrier_on(miniolt);
++		else
++			netif_carrier_off(miniolt);
++	}
++	miniolt = rcu_dereference(eth->fpga_data_ndev);
++	if (miniolt) {
++		if (READ_ONCE(eth->fpga_link_up) && netif_running(eth->ndev))
+ 			netif_carrier_on(miniolt);
+ 		else
+ 			netif_carrier_off(miniolt);
+@@ -2369,8 +2410,9 @@
+ 	struct net_device *ndev;
+ 	int ret;
+ 
+-	if (!eth->zx201_tagging ||
+-	    (!eth->companion_miniolt && !companion_miniolt_netdev))
++	if ((!eth->zx201_tagging && !eth->fpga_miniolt) ||
++	    (!eth->companion_miniolt && !companion_miniolt_netdev &&
++	     !eth->fpga_miniolt))
+ 		return 0;
+ 
+ 	ndev = devm_alloc_etherdev_mqs(eth->dev, sizeof(eth),
+--- a/drivers/net/ethernet/zte/zx279133-idm.c
++++ b/drivers/net/ethernet/zte/zx279133-idm.c
+@@ -2089,8 +2089,71 @@
+ 					 source_port == ZX279133_ZX201_FTTR_UNI_PORT ||
+ 					 source_port == ZX279133_ZX201_UNI_PORT ||
+ 					 source_port == ZX279133_ZX201_RJ45_RX_PORT);
++				bool fpga_rx = eth->fpga_miniolt && source_port == 5;
++				u32 fpga_meta0 = le32_to_cpu(READ_ONCE(desc->metadata[0]));
++				u16 fpga_meta0_hi = (fpga_meta0 >> 16) & 0x0fffU;
++				u16 fpga_meta1_lo = le32_to_cpu(READ_ONCE(desc->metadata[1])) &
++						     0xffffU;
+ 
+-				if (zx201_rx &&
++				if (fpga_rx &&
++				    (fpga_meta1_lo == ZX279133_ZX201_OMCI_TPID ||
++				     (skb->len >= VLAN_ETH_HLEN &&
++				      get_unaligned_be16(skb->data + 2 * ETH_ALEN) ==
++				      ZX279133_ZX201_OMCI_TPID))) {
++					struct net_device *miniolt;
++
++					rcu_read_lock();
++					miniolt = rcu_dereference(eth->miniolt_ndev);
++					if (miniolt && netif_running(miniolt)) {
++						dev_sw_netstats_rx_add(miniolt, skb->len);
++						skb->protocol = eth_type_trans(skb,
++								       miniolt);
++						netif_receive_skb(skb);
++					} else {
++						dev_kfree_skb_any(skb);
++					}
++					rcu_read_unlock();
++					goto release_desc;
++				} else if (fpga_rx) {
++					struct net_device *fdev;
++					u16 in_gem = fpga_meta0_hi;
++					u16 fvid = 0;
++
++					if (skb->len >= VLAN_ETH_HLEN &&
++					    get_unaligned_be16(skb->data + 2 * ETH_ALEN) ==
++					    ZX279133_ZX201_FTTR_TPID) {
++						in_gem = get_unaligned_be16(skb->data +
++									 2 * ETH_ALEN + 2) &
++							 0x0fffU;
++						memmove(skb->data + ZX279133_ZX201_TAG_LEN,
++							skb->data, 2 * ETH_ALEN);
++						skb_pull(skb, ZX279133_ZX201_TAG_LEN);
++						zx201_sw_stripped = true;
++					}
++					if (skb->len >= VLAN_ETH_HLEN &&
++					    eth_type_vlan(htons(get_unaligned_be16(
++						skb->data + 2 * ETH_ALEN))))
++						fvid = get_unaligned_be16(skb->data +
++									2 * ETH_ALEN + 2) &
++						       VLAN_VID_MASK;
++					rcu_read_lock();
++					fdev = rcu_dereference(eth->fpga_data_ndev);
++					if (!fdev || !netif_running(fdev) ||
++					    skb->len < ETH_HLEN) {
++						rcu_read_unlock();
++						dev_kfree_skb_any(skb);
++						goto release_desc;
++					}
++					if (in_gem >= 0x0100U &&
++					    in_gem < ZX279133_ZX201_FTTR_MC_GEM) {
++						zx279133_fttr_skb_mark_ingress(skb, in_gem);
++						zx279133_fttr_learn_rx(eth, skb->data + ETH_ALEN,
++								       fvid, in_gem);
++					}
++					len = skb->len;
++					rx_ndev = fdev;
++					companion_rcu_held = true;
++				} else if (zx201_rx &&
+ 				    rcu_access_pointer(eth->miniolt_ndev) &&
+ 				    skb->len >= VLAN_ETH_HLEN &&
+ 				    get_unaligned_be16(skb->data + 2 * ETH_ALEN) ==
+@@ -2115,7 +2178,7 @@
+ 				 * 57 = vendor UNI7 (2.5G RJ45, 0x0703 VID 0). 58 is the 9132
+ 				 * peer-link port and must not be stolen here.
+ 				 */
+-				if ((source_port == ZX279133_ZX201_FTTR_UNI_PORT ||
++				else if ((source_port == ZX279133_ZX201_FTTR_UNI_PORT ||
+ 				     (eth->zx201_tagging && eth->companion_fttr &&
+ 				      source_port == eth->primary_hw_port &&
+ 				      skb->len >= VLAN_ETH_HLEN &&
+--- a/drivers/net/ethernet/zte/zx279133-fttr.c
++++ b/drivers/net/ethernet/zte/zx279133-fttr.c
+@@ -646,15 +646,17 @@
+ out_unlock:
+ 	spin_unlock_bh(&eth->fttr_fdb_lock);
+ 
+-	if (dirty && !READ_ONCE(eth->fttr_stopping))
++	if (dirty && !eth->fpga_miniolt && !READ_ONCE(eth->fttr_stopping))
+ 		schedule_work(&eth->fttr_zcam_work);
+ }
+ 
+ void zx279133_fttr_learn_rx(struct zx279133_eth *eth, const u8 *sa,
+ 			    u16 vid, u16 gemport)
+ {
+-	if (!eth->companion_fttr || !READ_ONCE(eth->fttr_enabled) ||
+-	    READ_ONCE(eth->fttr_stopping) ||
++	bool enabled = eth->fpga_miniolt ||
++		(eth->companion_fttr && READ_ONCE(eth->fttr_enabled));
++
++	if (!enabled || READ_ONCE(eth->fttr_stopping) ||
+ 	    !is_valid_ether_addr(sa) || gemport < 0x0100U || gemport >= 0x0ffdU)
+ 		return;
+ 
+@@ -2303,3 +2305,131 @@
+ 					zx279133_companion_fttr_unregister,
+ 					eth);
+ }
++
++
++/* G7615 V1 external FPGA data conduit: stock eth4 / FTTR UNI equivalent.
++ * The FPGA sits behind XMAC0/XPCS0/UniSerDes lane 0 (native hw_port 5).
++ * Only the FDB lookup/learn helpers are shared with the ZX279201 companion
++ * path; no ZFP/ZCAM PPU microcode or SDT writes are performed here.
++ */
++static int zx279133_fpga_data_open(struct net_device *ndev)
++{
++\tstruct zx279133_eth *eth = *(struct zx279133_eth **)netdev_priv(ndev);
++
++\tif (!netif_running(eth->ndev))
++\t\treturn -ENETDOWN;
++\tzx279133_miniolt_update_carrier(eth);
++\tnetif_tx_start_all_queues(ndev);
++\treturn 0;
++}
++
++static int zx279133_fpga_data_stop(struct net_device *ndev)
++{
++\tstruct zx279133_eth *eth = *(struct zx279133_eth **)netdev_priv(ndev);
++\tunsigned int queue, slot;
++
++\tnetif_tx_disable(ndev);
++\tspin_lock_bh(&eth->tx_lock);
++\tfor (queue = 0; queue < ZX279133_CPU_TX_QUEUES; queue++) {
++\t\tstruct zx279133_tx_slot *slots = eth->tx[queue].slots;
++
++\t\tif (slots)
++\t\t\tfor (slot = 0; slot < ZX279133_IDM_TX_DEPTH; slot++)
++\t\t\t\tif (slots[slot].ndev == ndev)
++\t\t\t\t\tslots[slot].ndev = NULL;
++\t\tnetdev_tx_reset_queue(netdev_get_tx_queue(ndev, queue));
++\t}
++\tspin_unlock_bh(&eth->tx_lock);
++\treturn 0;
++}
++
++static netdev_tx_t zx279133_fpga_data_xmit(struct sk_buff *skb,
++\t\t\t\t\t   struct net_device *ndev)
++{
++\tstruct zx279133_eth *eth = *(struct zx279133_eth **)netdev_priv(ndev);
++\tu16 vid = 0, dst_gem;
++
++\tif (!netif_running(eth->ndev) || !READ_ONCE(eth->fpga_link_up) ||
++\t    skb->len < ETH_HLEN) {
++\t\tdev_kfree_skb_any(skb);
++\t\treturn NETDEV_TX_OK;
++\t}
++
++\tif (skb_vlan_tag_present(skb)) {
++\t\tvid = skb_vlan_tag_get_id(skb);
++\t} else if (skb->len >= VLAN_ETH_HLEN &&
++\t\t   eth_type_vlan(htons(get_unaligned_be16(skb->data +
++\t\t\t\t\t\t\t  2 * ETH_ALEN)))) {
++\t\tvid = get_unaligned_be16(skb->data + 2 * ETH_ALEN + 2) &
++\t\t      VLAN_VID_MASK;
++\t}
++
++\tdst_gem = zx279133_fttr_lookup_gem(eth, skb->data, vid);
++\treturn zx279133_companion_fttr_push_xmit(eth, ndev, skb, dst_gem);
++}
++
++static const struct net_device_ops zx279133_fpga_data_ops = {
++\t.ndo_open\t\t= zx279133_fpga_data_open,
++\t.ndo_stop\t\t= zx279133_fpga_data_stop,
++\t.ndo_start_xmit\t\t= zx279133_fpga_data_xmit,
++\t.ndo_set_mac_address\t= eth_mac_addr,
++\t.ndo_validate_addr\t= eth_validate_addr,
++\t.ndo_get_stats64\t= dev_get_tstats64,
++};
++
++static void zx279133_fpga_data_unregister(void *data)
++{
++\tstruct zx279133_eth *eth = data;
++\tstruct net_device *ndev = rcu_access_pointer(eth->fpga_data_ndev);
++
++\tif (!ndev)
++\t\treturn;
++\tRCU_INIT_POINTER(eth->fpga_data_ndev, NULL);
++\tsynchronize_net();
++\tunregister_netdev(ndev);
++}
++
++int zx279133_fpga_data_register(struct zx279133_eth *eth)
++{
++\tstruct net_device *ndev;
++\tint ret;
++
++\tif (!eth->fpga_miniolt || eth->companion_fttr)
++\t\treturn 0;
++
++\tndev = devm_alloc_etherdev_mqs(eth->dev, sizeof(eth),
++\t\t\t\t       ZX279133_CPU_TX_QUEUES,
++\t\t\t\t       ZX279133_CPU_RX_QUEUES);
++\tif (!ndev)
++\t\treturn -ENOMEM;
++
++\t*(struct zx279133_eth **)netdev_priv(ndev) = eth;
++\tstrscpy(ndev->name, "fttr0", sizeof(ndev->name));
++\tSET_NETDEV_DEV(ndev, eth->dev);
++\tndev->netdev_ops = &zx279133_fpga_data_ops;
++\tndev->mtu = ETH_DATA_LEN;
++\tndev->min_mtu = ETH_MIN_MTU;
++\tndev->max_mtu = ETH_DATA_LEN;
++\tndev->tstats = devm_netdev_alloc_pcpu_stats(eth->dev,
++\t\t\t\t\t\t    struct pcpu_sw_netstats);
++\tif (!ndev->tstats)
++\t\treturn -ENOMEM;
++\tndev->priv_flags |= IFF_LIVE_ADDR_CHANGE;
++\teth_hw_addr_set(ndev, eth->ndev->dev_addr);
++\tndev->hw_features |= eth->ndev->hw_features &
++\t\t\t     (NETIF_F_SG | NETIF_F_RXHASH);
++\tndev->hw_features |= NETIF_F_HW_TC;
++\tndev->features |= ndev->hw_features;
++\tndev->vlan_features |= eth->ndev->vlan_features & NETIF_F_SG;
++\tnetif_carrier_off(ndev);
++
++\tret = register_netdev(ndev);
++\tif (ret)
++\t\treturn ret;
++\trcu_assign_pointer(eth->fpga_data_ndev, ndev);
++\tdev_info(eth->dev,
++\t\t "%s: G7615 external FPGA data netdev registered (XMAC0 hw_port 5, 0x0702 GEM)\n",
++\t\t ndev->name);
++\treturn devm_add_action_or_reset(eth->dev, zx279133_fpga_data_unregister,
++\t\t\t\t\teth);
++}
