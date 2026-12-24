@@ -1054,3 +1054,16 @@ Signed-off-by: ZWRT Engineering <dev@zwrt.local>
 +	return devm_add_action_or_reset(eth->dev, zx279133_fpga_data_unregister,
 +					eth);
 +}
+--- a/Documentation/devicetree/bindings/net/zte,zx279133-nppt.yaml
++++ b/Documentation/devicetree/bindings/net/zte,zx279133-nppt.yaml
+@@ -133,6 +133,10 @@
+     type: boolean
+     description: Expose companion 0x0701 OMCI management netdev (mini-olt)
+ 
++  zte,fpga-miniolt:
++    type: boolean
++    description: G7615 V1 XMAC0/XPCS0/UniSerDes lane 0 external FPGA mini-OLT conduit
++
+   ethernet-lan-cpu:
+     type: object
+     description: Dedicated DSA conduit netdev for the XMAC0 LAN path
