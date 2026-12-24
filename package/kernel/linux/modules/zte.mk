@@ -52,6 +52,27 @@ endef
 
 $(eval $(call KernelPackage,zte-zx279201))
 
+define KernelPackage/zte-g7615-fpga
+  SUBMENU:=Network Devices
+  TITLE:=ZTE G7615 V1 external FPGA bitstream loader and management interface
+  DEPENDS:=@TARGET_zte
+  KCONFIG:= \
+	CONFIG_SPI_G7615_FPGA_LOADER=m \
+	CONFIG_SPI_G7615_FPGA=m
+  FILES:= \
+	$(LINUX_DIR)/drivers/spi/spi-g7615-fpga-loader.ko \
+	$(LINUX_DIR)/drivers/spi/spi-g7615-fpga-mgmt.ko
+  AUTOLOAD:=$(call AutoLoad,30,spi-g7615-fpga-loader spi-g7615-fpga-mgmt,1)
+endef
+
+define KernelPackage/zte-g7615-fpga/description
+ External Xilinx Artix-7 FPGA bitstream loader (SSP1) and vendor
+ /dev/peripheral register management interface (SSP0) for ZTE ZXHN
+ G7615 V1 boards.
+endef
+
+$(eval $(call KernelPackage,zte-g7615-fpga))
+
 define KernelPackage/leds-zx279133-sr
   SUBMENU:=$(LEDS_MENU)
   TITLE:=ZTE ZX279133 front-panel shift-register LEDs

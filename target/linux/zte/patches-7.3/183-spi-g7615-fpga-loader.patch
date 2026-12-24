@@ -1,0 +1,190 @@
+From: ZWRT <zwrt@fxfall.dev>
+Subject: [PATCH] spi: add G7615 V1 FPGA bitstream loader
+
+--- a/drivers/spi/Kconfig
++++ b/drivers/spi/Kconfig
+@@ -1478,4 +1478,11 @@
+ 	  ZXHN G7615 V1 boards. It preserves the vendor /dev/peripheral
+ 	  ioctl ABI used by the downstream FTTR mini-OLT stack.
+ 
++config SPI_G7615_FPGA_LOADER
++	tristate "ZTE G7615 external FPGA bitstream loader"
++	depends on OF && FW_LOADER
++	help
++	  Loads the external Xilinx Artix-7 FPGA bitstream over SSP1 on
++	  ZTE ZXHN G7615 V1 boards.
++
+ endif # SPI
+--- a/drivers/spi/Makefile
++++ b/drivers/spi/Makefile
+@@ -183,4 +183,6 @@
+ obj-$(CONFIG_SPI_OFFLOAD_TRIGGER_PWM)	+= spi-offload-trigger-pwm.o
+ obj-$(CONFIG_SPI_OFFLOAD_TRIGGER_ADI_UTIL_SD) += spi-offload-trigger-adi-util-sigma-delta.o
+ obj-$(CONFIG_SPI_ZX279133_SSP)		+= spi-zx279133-ssp.o
+-obj-$(CONFIG_SPI_G7615_FPGA)		+= spi-g7615-fpga.o
++obj-$(CONFIG_SPI_G7615_FPGA_LOADER)	+= spi-g7615-fpga-loader.o
++obj-$(CONFIG_SPI_G7615_FPGA)		+= spi-g7615-fpga-mgmt.o
++spi-g7615-fpga-mgmt-y			:= spi-g7615-fpga.o
+--- /dev/null
++++ b/drivers/spi/spi-g7615-fpga-loader.c
+@@ -0,0 +1,160 @@
++// SPDX-License-Identifier: GPL-2.0
++/*
++ * ZTE G7615 V1 external FPGA bitstream loader.
++ *
++ * G7615 V1 (ZX279132) boots with its external Xilinx Artix-7 FPGA
++ * unconfigured.  U-Boot does not load the bitstream; the vendor firmware
++ * uses fpga_download.ko to:
++ *   1. pulse the FPGA configuration reset GPIO (raw GPIO 63: 1 -> 0 -> 1),
++ *   2. temporarily switch the SSP1 pins to mux 0 (and park p0-2..p0-5 in
++ *      GPIO mode, matching the vendor vid=57 sequence),
++ *   3. clock the raw fpga_firmware.bin bitstream out over SSP1 at 1.5625 MHz,
++ *   4. restore the pinctrl registers.
++ *
++ * This driver performs the same sequence from a post-rootfs module so the
++ * bitstream can live in /lib/firmware (the kernel FIT slot has no room for
++ * the 3.6 MiB blob).
++ */
++
++#include <linux/delay.h>
++#include <linux/firmware.h>
++#include <linux/gpio/consumer.h>
++#include <linux/io.h>
++#include <linux/module.h>
++#include <linux/of.h>
++#include <linux/of_address.h>
++#include <linux/sched.h>
++#include <linux/spi/spi.h>
++
++#define G7615_FPGA_CHUNK	16	/* SSP FIFO depth */
++#define G7615_FPGA_RESET_MS	11
++
++static int g7615_fpga_send(struct spi_device *spi, const u8 *data, size_t len)
++{
++	size_t off = 0;
++
++	while (off < len) {
++		size_t chunk = min_t(size_t, len - off, G7615_FPGA_CHUNK);
++		int ret;
++
++		ret = spi_write(spi, data + off, chunk);
++		if (ret)
++			return ret;
++
++		off += chunk;
++		if (!(off & 0xfff))
++			cond_resched();
++	}
++
++	return 0;
++}
++
++static int g7615_fpga_bitstream_probe(struct spi_device *spi)
++{
++	struct device *dev = &spi->dev;
++	struct gpio_desc *reset;
++	const struct firmware *fw;
++	struct device_node *pinctrl_np;
++	struct resource res;
++	void __iomem *pinctrl = NULL;
++	const char *fw_name = "zte/g7615-fpga.bin";
++	u32 bank0, bank1;
++	int ret;
++
++	reset = devm_gpiod_get(dev, "reset", GPIOD_OUT_HIGH);
++	if (IS_ERR(reset))
++		return dev_err_probe(dev, PTR_ERR(reset),
++				     "failed to get FPGA reset GPIO\n");
++
++	pinctrl_np = of_parse_phandle(dev->of_node, "zte,pinctrl", 0);
++	if (!pinctrl_np)
++		return dev_err_probe(dev, -EINVAL,
++				     "missing zte,pinctrl phandle\n");
++	ret = of_address_to_resource(pinctrl_np, 0, &res);
++	of_node_put(pinctrl_np);
++	if (ret)
++		return dev_err_probe(dev, ret,
++				     "failed to resolve pinctrl resource\n");
++	pinctrl = devm_ioremap(dev, res.start, resource_size(&res));
++	if (!pinctrl)
++		return dev_err_probe(dev, -ENOMEM,
++				     "failed to map pinctrl registers\n");
++
++	device_property_read_string(dev, "firmware-name", &fw_name);
++	ret = request_firmware(&fw, fw_name, dev);
++	if (ret)
++		return dev_err_probe(dev, ret,
++				     "failed to load FPGA bitstream '%s'\n",
++				     fw_name);
++	if (fw->size < 16 || fw->size > 16 * 1024 * 1024) {
++		ret = -EINVAL;
++		dev_err(dev, "invalid FPGA bitstream size %zu\n", fw->size);
++		goto out_release;
++	}
++
++	dev_info(dev,
++		 "loading %zu-byte FPGA bitstream from %s over SSP1\n",
++		 fw->size, fw_name);
++
++	/* Match the vendor 1 -> 0 -> 1 FPGA configuration reset. */
++	gpiod_set_value_cansleep(reset, 1);
++	msleep(G7615_FPGA_RESET_MS);
++	gpiod_set_value_cansleep(reset, 0);
++	msleep(G7615_FPGA_RESET_MS);
++	gpiod_set_value_cansleep(reset, 1);
++	msleep(G7615_FPGA_RESET_MS);
++
++	/*
++	 * Vendor fpga_download.ko pinmux window for vid=57:
++	 *  - bank 0 (p0-2..p0-5): temporarily park in GPIO mux 3
++	 *  - bank 1 (p1-7..p1-9): temporarily select SSP1 mux 0
++	 * Restore the original values afterwards.
++	 */
++	bank0 = readl(pinctrl + 0x00);
++	bank1 = readl(pinctrl + 0x04);
++	writel((bank0 & 0xffff81c7) | 0x3618, pinctrl + 0x00);
++	writel(bank1 & 0xf01fffff, pinctrl + 0x04);
++	(void)readl(pinctrl + 0x04);
++
++	ret = g7615_fpga_send(spi, fw->data, fw->size);
++
++	writel(bank0, pinctrl + 0x00);
++	writel((bank1 & 0xf01fffff) | 0x09600000, pinctrl + 0x04);
++	(void)readl(pinctrl + 0x04);
++
++	if (ret) {
++		dev_err(dev, "FPGA bitstream SPI transfer failed (%d)\n", ret);
++	} else {
++		dev_info(dev, "FPGA bitstream transfer complete\n");
++	}
++
++out_release:
++	release_firmware(fw);
++	return ret;
++}
++
++static const struct spi_device_id g7615_fpga_bitstream_id[] = {
++	{ "g7615-fpga-bitstream", 0 },
++	{ }
++};
++MODULE_DEVICE_TABLE(spi, g7615_fpga_bitstream_id);
++
++static const struct of_device_id g7615_fpga_bitstream_of_match[] = {
++	{ .compatible = "zte,g7615-fpga-bitstream" },
++	{ }
++};
++MODULE_DEVICE_TABLE(of, g7615_fpga_bitstream_of_match);
++
++static struct spi_driver g7615_fpga_bitstream_driver = {
++	.driver = {
++		.name = "g7615-fpga-bitstream",
++		.of_match_table = g7615_fpga_bitstream_of_match,
++	},
++	.probe = g7615_fpga_bitstream_probe,
++	.id_table = g7615_fpga_bitstream_id,
++};
++module_spi_driver(g7615_fpga_bitstream_driver);
++
++MODULE_DESCRIPTION("ZTE G7615 V1 external FPGA bitstream loader");
++MODULE_AUTHOR("ZWRT Project");
++MODULE_LICENSE("GPL");

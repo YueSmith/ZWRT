@@ -116,6 +116,8 @@ define Device/zte_g7615
   DEVICE_MODEL := ZXHN G7615
   DEVICE_DTS := zx279132-zte-g7615
   DEVICE_PACKAGES += \
+	kmod-zte-g7615-fpga \
+	zte-g7615-fpga-firmware \
 	kmod-mt7915e \
 	kmod-mt7916-firmware \
 	wpad-openssl \

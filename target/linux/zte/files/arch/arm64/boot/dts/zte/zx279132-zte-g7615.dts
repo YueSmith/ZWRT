@@ -224,10 +224,13 @@
 &ssp1 {
 	status = "okay";
 
-	silicon@0 {
-		compatible = "rohm,dh2228fv";
+	firmware@0 {
+		compatible = "zte,g7615-fpga-bitstream";
 		reg = <0>;
 		spi-max-frequency = <1562500>;
+		reset-gpios = <&gpio3 15 GPIO_ACTIVE_HIGH>;
+		zte,pinctrl = <&pinctrl>;
+		firmware-name = "zte/g7615-fpga.bin";
 	};
 };
 
