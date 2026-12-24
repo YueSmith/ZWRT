@@ -25,7 +25,7 @@ Subject: [PATCH] spi: add ZTE G7615 V1 FPGA management interface
 +obj-$(CONFIG_SPI_G7615_FPGA)		+= spi-g7615-fpga.o
 --- /dev/null
 +++ b/drivers/spi/spi-g7615-fpga.c
-@@ -0,0 +1,316 @@
+@@ -0,0 +1,323 @@
 +// SPDX-License-Identifier: GPL-2.0
 +/*
 + * ZTE G7615 V1 external FPGA management interface.
@@ -322,6 +322,12 @@ Subject: [PATCH] spi: add ZTE G7615 V1 FPGA management interface
 +	misc_deregister(&fpga->mdev);
 +}
 +
++static const struct spi_device_id g7615_fpga_id[] = {
++	{ "g7615-fpga", 0 },
++	{ }
++};
++MODULE_DEVICE_TABLE(spi, g7615_fpga_id);
++
 +static const struct of_device_id g7615_fpga_of_match[] = {
 +	{ .compatible = "zte,g7615-fpga" },
 +	{ }
@@ -336,6 +342,7 @@ Subject: [PATCH] spi: add ZTE G7615 V1 FPGA management interface
 +	},
 +	.probe = g7615_fpga_probe,
 +	.remove = g7615_fpga_remove,
++	.id_table = g7615_fpga_id,
 +};
 +module_spi_driver(g7615_fpga_driver);
 +
