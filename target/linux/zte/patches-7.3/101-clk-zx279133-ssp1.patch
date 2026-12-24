@@ -1,0 +1,85 @@
+From: ZWRT <zwrt@fxfall.dev>
+Subject: [PATCH] clk: zx279133: add LSP1 SSP1 clock and reset
+
+--- a/drivers/clk/clk-zx279133.c
++++ b/drivers/clk/clk-zx279133.c
+@@ -74,8 +74,8 @@
+ #define ZX279133_I2C_PCLK_GATE	0
+ #define ZX279133_I2C_WCLK_GATE	1
+ #define ZX279133_I2C_WCLK_MUX	9
+-#define ZX279133_LSP1_NUM_CLKS	(ZX279133_LSP1_CLK_SSP0_WCLK + 1)
+-#define ZX279133_LSP1_NUM_RESETS	(ZX279133_LSP1_RESET_SSP0 + 1)
++#define ZX279133_LSP1_NUM_CLKS	(ZX279133_LSP1_CLK_SSP1_WCLK + 1)
++#define ZX279133_LSP1_NUM_RESETS	(ZX279133_LSP1_RESET_SSP1 + 1)
+ #define ZX279133_TOPCRM_PVT_PCLK_GATE_CTRL	0x30
+ #define ZX279133_TOPCRM_PVT_PCLK_GATE	12
+ #define ZX279133_TOPCRM_MISC_DIV_CTRL	0x58
+@@ -205,6 +205,9 @@
+ 	struct clk_mux ssp0_mux;
+ 	struct clk_divider ssp0_divider;
+ 	struct clk_gate ssp0_gate;
++	struct clk_mux ssp1_mux;
++	struct clk_divider ssp1_divider;
++	struct clk_gate ssp1_gate;
+ 	struct clk_mux i2c_muxes[2];
+ 	struct clk_gate i2c_gates[2];
+ 	struct reset_controller_dev rcdev;
+@@ -1731,6 +1734,39 @@
+ 				     "SSP0 WCLK registration failed\n");
+ 	priv->data.hws[ZX279133_LSP1_CLK_SSP0_WCLK] = hw;
+ 
++	/* SSP1 mirrors SSP0 at offset 0x18 and also uses a one-based divider. */
++	reg = base + 0x18;
++	priv->reset_regs[ZX279133_LSP1_RESET_SSP1] = reg;
++	hw = devm_clk_hw_register_gate_parent_data(dev, "ssp1_pclk",
++						   &lsp1_pclk_parent, 0, reg,
++						   0, 0, &priv->lock);
++	if (IS_ERR(hw))
++		return dev_err_probe(dev, PTR_ERR(hw),
++				     "SSP1 PCLK registration failed\n");
++	priv->data.hws[ZX279133_LSP1_CLK_SSP1_PCLK] = hw;
++
++	priv->ssp1_mux.reg = reg;
++	priv->ssp1_mux.shift = 9;
++	priv->ssp1_mux.mask = 1;
++	priv->ssp1_mux.lock = &priv->lock;
++	priv->ssp1_divider.reg = reg;
++	priv->ssp1_divider.shift = 11;
++	priv->ssp1_divider.width = 6;
++	priv->ssp1_divider.flags = CLK_DIVIDER_ONE_BASED;
++	priv->ssp1_divider.lock = &priv->lock;
++	priv->ssp1_gate.reg = reg;
++	priv->ssp1_gate.bit_idx = 1;
++	priv->ssp1_gate.lock = &priv->lock;
++	hw = devm_clk_hw_register_composite_pdata(dev, "ssp1_wclk",
++			lsp1_i2c_wclk_parents, ARRAY_SIZE(lsp1_i2c_wclk_parents),
++			&priv->ssp1_mux.hw, &clk_mux_ops,
++			&priv->ssp1_divider.hw, &clk_divider_ops,
++			&priv->ssp1_gate.hw, &clk_gate_ops, 0);
++	if (IS_ERR(hw))
++		return dev_err_probe(dev, PTR_ERR(hw),
++				     "SSP1 WCLK registration failed\n");
++	priv->data.hws[ZX279133_LSP1_CLK_SSP1_WCLK] = hw;
++
+ 	priv->data.num = ZX279133_LSP1_NUM_CLKS;
+ 	data = &priv->data;
+ 	priv->rcdev.ops = &zx279133_lsp1_reset_ops;
+--- a/include/dt-bindings/clock/zte,zx279133-lsp.h
++++ b/include/dt-bindings/clock/zte,zx279133-lsp.h
+@@ -25,5 +25,7 @@
+ #define ZX279133_LSP1_CLK_I2C1_WCLK	15
+ #define ZX279133_LSP1_CLK_SSP0_PCLK	16
+ #define ZX279133_LSP1_CLK_SSP0_WCLK	17
++#define ZX279133_LSP1_CLK_SSP1_PCLK	18
++#define ZX279133_LSP1_CLK_SSP1_WCLK	19
+ 
+ #endif
+--- a/include/dt-bindings/reset/zte,zx279133-lsp.h
++++ b/include/dt-bindings/reset/zte,zx279133-lsp.h
+@@ -10,5 +10,6 @@
+ #define ZX279133_LSP1_RESET_I2C0	2
+ #define ZX279133_LSP1_RESET_I2C1	3
+ #define ZX279133_LSP1_RESET_SSP0	4
++#define ZX279133_LSP1_RESET_SSP1	5
+ 
+ #endif

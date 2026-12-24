@@ -28,10 +28,15 @@
  *              not pulsed on ifup to avoid 3..4 s link renegotiation)
  *              3x 1GbE   Internal GE PHYs 0xb..0xd (@ MDIO0 -> SMAC1..3 -> lan2..lan4)
  *  - Optical:  Multi-protocol (XG-PON / GPON / XGS-PON / 1G-EPON / 10G-EPON) &
- *              multi-BOSA adaptive optical interface on hardware &i2c0 (p0-7/p0-8;
- *              &i2c1 on p0-9/p0-10 is permanently locked for A53 Vcore Buck PWM),
- *              txp-gpios = gpio2.2 (active-low), opsd-gpios = gpio2.1 (active-low),
- *              pon_ben = p2-3
+ *              multi-BOSA adaptive optical interface on hardware &i2c0 (p0-7/p0-8);
+ *              &i2c1 on p0-9/p0-10 carries the downstream UX3326 BoB and shares
+ *              those pads with A53 Vcore Buck PWM (enabled without pinctrl-0 to
+ *              preserve the bootloader pinmux; ZX279132 pinctrl refuses to
+ *              remux p0-9/p0-10), txp-gpios = gpio2.2 (active-low),
+ *              opsd-gpios = gpio2.1 (active-low), pon_ben = p2-3
+ *  - Downlink: FTTR optical mini-OLT on the external Xilinx FPGA, with the
+ *              management register interface on SSP0 (25 MHz) and bitstream
+ *              configuration interface on SSP1 (1.5625 MHz)
  *  - USB:      Dual non-coherent USB 3.0 xHCI (&usb2 @ 0x15008000 + &usb3 @ 0x15010000)
  *  - Front UI: 12x active-low GPIO LEDs + 3x active-low GPIO keys (reset/wps/wlan)
  */
@@ -51,6 +56,9 @@
 		led-failsafe = &led_power;
 		led-running = &led_power;
 		led-upgrade = &led_power;
+		i2c1 = &i2c1;
+		spi0 = &ssp0;
+		spi1 = &ssp1;
 	};
 
 	reserved-memory {
@@ -191,6 +199,36 @@
 
 &i2c0 {
 	status = "okay";
+};
+
+/*
+ * Downstream FTTR UX3326 BoB shares p0-9/p0-10 with the CPU Buck PWM.
+ * Keep pinctrl untouched (matching the vendor DT and bootloader pinmux).
+ */
+&i2c1 {
+	status = "okay";
+};
+
+/* External Xilinx Artix-7 FPGA register management interface (25 MHz). */
+&ssp0 {
+	status = "okay";
+
+	fpga: fpga@0 {
+		compatible = "zte,g7615-fpga";
+		reg = <0>;
+		spi-max-frequency = <25000000>;
+	};
+};
+
+/* FPGA bitstream configuration interface (1.5625 MHz). */
+&ssp1 {
+	status = "okay";
+
+	silicon@0 {
+		compatible = "rohm,dh2228fv";
+		reg = <0>;
+		spi-max-frequency = <1562500>;
+	};
 };
 
 &usb2 {

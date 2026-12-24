@@ -579,8 +579,10 @@
 
 		/*
 		 * i2c1 shares p0-9/p0-10 with PWM0/PWM1 (vcc0v8_a53 CPU Buck
-		 * feedback on ZX279132); keep disabled and never mux p0-9/p0-10
-		 * away from PWM on PWM-regulated ZX279132 boards.
+		 * feedback on ZX279132).  Boards with the downstream UX3326 may
+		 * enable it without pinctrl-0 so the bootloader-selected pinmux
+		 * is preserved; the ZX279132 pinctrl driver refuses to remux
+		 * p0-9/p0-10.
 		 */
 		i2c1: i2c@14f04000 {
 			compatible = "zte,zx279133-i2c";
@@ -608,6 +610,18 @@
 			resets = <&lsp1_clk ZX279133_LSP1_RESET_SSP0>;
 			pinctrl-names = "default";
 			pinctrl-0 = <&ssp0_pins>;
+			#address-cells = <1>;
+			#size-cells = <0>;
+			status = "disabled";
+		};
+
+		ssp1: spi@14f06000 {
+			compatible = "zte,zx279133-ssp";
+			reg = <0x0 0x14f06000 0x0 0x1000>;
+			clocks = <&lsp1_clk ZX279133_LSP1_CLK_SSP1_PCLK>,
+				 <&lsp1_clk ZX279133_LSP1_CLK_SSP1_WCLK>;
+			clock-names = "pclk", "wclk";
+			resets = <&lsp1_clk ZX279133_LSP1_RESET_SSP1>;
 			#address-cells = <1>;
 			#size-cells = <0>;
 			status = "disabled";
