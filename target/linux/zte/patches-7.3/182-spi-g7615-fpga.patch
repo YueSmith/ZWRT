@@ -1,0 +1,344 @@
+From: ZWRT <zwrt@fxfall.dev>
+Subject: [PATCH] spi: add ZTE G7615 V1 FPGA management interface
+
+--- a/drivers/spi/Kconfig
++++ b/drivers/spi/Kconfig
+@@ -1470,4 +1470,12 @@
+ 	help
+ 	  PIO management transactions on the ZX279133 SSP controller.
+ 
++config SPI_G7615_FPGA
++	tristate "ZTE G7615 external FPGA management interface"
++	depends on OF
++	help
++	  SPI management interface for the external Xilinx FPGA on ZTE
++	  ZXHN G7615 V1 boards. It preserves the vendor /dev/peripheral
++	  ioctl ABI used by the downstream FTTR mini-OLT stack.
++
+ endif # SPI
+--- a/drivers/spi/Makefile
++++ b/drivers/spi/Makefile
+@@ -183,3 +183,4 @@
+ obj-$(CONFIG_SPI_OFFLOAD_TRIGGER_PWM)	+= spi-offload-trigger-pwm.o
+ obj-$(CONFIG_SPI_OFFLOAD_TRIGGER_ADI_UTIL_SD) += spi-offload-trigger-adi-util-sigma-delta.o
+ obj-$(CONFIG_SPI_ZX279133_SSP)		+= spi-zx279133-ssp.o
++obj-$(CONFIG_SPI_G7615_FPGA)		+= spi-g7615-fpga.o
+--- /dev/null
++++ b/drivers/spi/spi-g7615-fpga.c
+@@ -0,0 +1,316 @@
++// SPDX-License-Identifier: GPL-2.0
++/*
++ * ZTE G7615 V1 external FPGA management interface.
++ *
++ * G7615 V1 (ZX279132) uses an external Xilinx Artix-7 FPGA for the
++ * downstream FTTR PON mini-OLT.  The SoC talks to its register file over
++ * SSP0 (spi0.0, mode 0, up to 25 MHz):
++ *
++ *   read : TX { addr_hi, addr_lo, 0x00, 0x00, 0x00, 0x00, 0x00 }
++ *          RX bytes 3..6 hold the 32-bit big-endian register value.
++ *   write: TX { addr_hi | 0x80, addr_lo, data[3..0], 0x00 }
++ *
++ * Reads use one full-duplex 7-byte SPI transfer so CS stays asserted for
++ * the command and data phases; the SSP controller completes one FIFO
++ * transaction per transfer.
++ *
++ * The factory userspace ABI is /dev/peripheral ioctl 0x35/0x36 with a
++ * 16-byte request.  Keep that ABI so the vendor OLT application and
++ * libminiolt can run unchanged, while the kernel driver is ours.
++ *
++ * Addresses are 15-bit word addresses (0x0000..0x7fff).  The vendor
++ * g_fpp_reg_info table uses byte offsets; userspace converts byte
++ * offset >> 2 before calling this driver.
++ */
++
++#include <linux/build_bug.h>
++#include <linux/compat.h>
++#include <linux/fs.h>
++#include <linux/miscdevice.h>
++#include <linux/module.h>
++#include <linux/mutex.h>
++#include <linux/of.h>
++#include <linux/slab.h>
++#include <linux/spi/spi.h>
++#include <linux/uaccess.h>
++#include <linux/unaligned.h>
++
++#define G7615_FPGA_IOC_READ  0x35
++#define G7615_FPGA_IOC_WRITE 0x36
++
++#define G7615_FPGA_MAX_REG 0x7fff
++#define G7615_FPGA_FRAME_LEN 7
++
++struct g7615_fpga_req {
++	u8 bus;
++	u8 mode;
++	u8 addr_hi;
++	u8 addr_lo;
++	u8 data[4];
++	u8 reserved[4];
++	__le32 result;
++} __packed;
++
++static_assert(sizeof(struct g7615_fpga_req) == 16);
++
++struct g7615_fpga {
++	struct spi_device *spi;
++	struct miscdevice mdev;
++	struct mutex lock;
++	u64 reads;
++	u64 writes;
++	u64 errors;
++	u32 last_reg;
++	int last_errno;
++};
++
++static int g7615_fpga_read(struct g7615_fpga *fpga, u16 reg, u32 *val)
++{
++	u8 tx[G7615_FPGA_FRAME_LEN] = {
++		(reg >> 8) & 0x7f, reg & 0xff, 0, 0, 0, 0, 0,
++	};
++	u8 rx[G7615_FPGA_FRAME_LEN] = { 0 };
++	struct spi_transfer xfer = {
++		.tx_buf = tx,
++		.rx_buf = rx,
++		.len = sizeof(tx),
++	};
++	__be32 v;
++	int ret;
++
++	ret = spi_sync_transfer(fpga->spi, &xfer, 1);
++	if (ret)
++		return ret;
++
++	memcpy(&v, rx + 3, sizeof(v));
++	*val = be32_to_cpu(v);
++	return 0;
++}
++
++static int g7615_fpga_write(struct g7615_fpga *fpga, u16 reg, u32 val)
++{
++	u8 tx[G7615_FPGA_FRAME_LEN] = {
++		((reg >> 8) & 0x7f) | 0x80,
++		reg & 0xff,
++		0, 0, 0, 0, 0,
++	};
++	__be32 v = cpu_to_be32(val);
++
++	memcpy(tx + 2, &v, sizeof(v));
++	return spi_write(fpga->spi, tx, sizeof(tx));
++}
++
++static long g7615_fpga_ioctl(struct file *file, unsigned int cmd,
++			     unsigned long arg)
++{
++	struct g7615_fpga *fpga = file->private_data;
++	void __user *argp = (void __user *)arg;
++	struct g7615_fpga_req req;
++	u16 reg;
++	u32 val;
++	bool write;
++	int ret;
++
++	if (cmd != G7615_FPGA_IOC_READ && cmd != G7615_FPGA_IOC_WRITE)
++		return -ENOTTY;
++	if (!capable(CAP_SYS_RAWIO))
++		return -EPERM;
++	if (copy_from_user(&req, argp, sizeof(req)))
++		return -EFAULT;
++
++	write = cmd == G7615_FPGA_IOC_WRITE;
++	if (req.bus || req.mode)
++		return -EINVAL;
++	if (write != !!(req.addr_hi & 0x80))
++		return -EINVAL;
++
++	reg = ((req.addr_hi & 0x7f) << 8) | req.addr_lo;
++	if (reg > G7615_FPGA_MAX_REG)
++		return -EINVAL;
++
++	mutex_lock(&fpga->lock);
++	if (write) {
++		val = get_unaligned_be32(req.data);
++		fpga->writes++;
++		ret = g7615_fpga_write(fpga, reg, val);
++	} else {
++		fpga->reads++;
++		ret = g7615_fpga_read(fpga, reg, &val);
++		if (!ret) {
++			req.result = cpu_to_le32(val);
++			if (copy_to_user(argp, &req, sizeof(req)))
++				ret = -EFAULT;
++		}
++	}
++	if (ret) {
++		fpga->errors++;
++		fpga->last_errno = ret;
++	}
++	fpga->last_reg = reg;
++	mutex_unlock(&fpga->lock);
++
++	return ret;
++}
++
++static int g7615_fpga_open(struct inode *inode, struct file *file)
++{
++	struct miscdevice *mdev = file->private_data;
++	struct g7615_fpga *fpga = container_of(mdev, struct g7615_fpga, mdev);
++
++	file->private_data = fpga;
++	return 0;
++}
++
++static int g7615_fpga_release(struct inode *inode, struct file *file)
++{
++	return 0;
++}
++
++static const struct file_operations g7615_fpga_fops = {
++	.owner = THIS_MODULE,
++	.open = g7615_fpga_open,
++	.release = g7615_fpga_release,
++	.unlocked_ioctl = g7615_fpga_ioctl,
++	.compat_ioctl = compat_ptr_ioctl,
++};
++
++static ssize_t version_show(struct device *dev,
++			    struct device_attribute *attr, char *buf)
++{
++	struct g7615_fpga *fpga = dev_get_drvdata(dev);
++	u32 val = 0;
++	int ret;
++
++	mutex_lock(&fpga->lock);
++	ret = g7615_fpga_read(fpga, 0x0000, &val);
++	mutex_unlock(&fpga->lock);
++	if (ret)
++		return ret;
++
++	return sysfs_emit(buf, "0x%08x\n", val);
++}
++static DEVICE_ATTR_RO(version);
++
++static ssize_t optical_state_show(struct device *dev,
++				  struct device_attribute *attr, char *buf)
++{
++	struct g7615_fpga *fpga = dev_get_drvdata(dev);
++	u32 val = 0;
++	int ret;
++
++	mutex_lock(&fpga->lock);
++	ret = g7615_fpga_read(fpga, 0x000a, &val);
++	mutex_unlock(&fpga->lock);
++	if (ret)
++		return ret;
++
++	return sysfs_emit(buf, "0x%08x\n", val);
++}
++static DEVICE_ATTR_RO(optical_state);
++
++static ssize_t stats_show(struct device *dev,
++			  struct device_attribute *attr, char *buf)
++{
++	struct g7615_fpga *fpga = dev_get_drvdata(dev);
++	u64 reads, writes, errors;
++	u32 last_reg;
++	int last_errno;
++
++	mutex_lock(&fpga->lock);
++	reads = fpga->reads;
++	writes = fpga->writes;
++	errors = fpga->errors;
++	last_reg = fpga->last_reg;
++	last_errno = fpga->last_errno;
++	mutex_unlock(&fpga->lock);
++
++	return sysfs_emit(buf,
++			  "reads=%llu writes=%llu errors=%llu last_reg=0x%04x last_errno=%d\n",
++			  reads, writes, errors, last_reg, last_errno);
++}
++static DEVICE_ATTR_RO(stats);
++
++static struct attribute *g7615_fpga_attrs[] = {
++	&dev_attr_version.attr,
++	&dev_attr_optical_state.attr,
++	&dev_attr_stats.attr,
++	NULL,
++};
++ATTRIBUTE_GROUPS(g7615_fpga);
++
++static int g7615_fpga_probe(struct spi_device *spi)
++{
++	struct g7615_fpga *fpga;
++	u32 version = 0;
++	u32 optical = 0;
++	int ret;
++
++	fpga = devm_kzalloc(&spi->dev, sizeof(*fpga), GFP_KERNEL);
++	if (!fpga)
++		return -ENOMEM;
++
++	fpga->spi = spi;
++	mutex_init(&fpga->lock);
++	spi_set_drvdata(spi, fpga);
++
++	spi->mode = SPI_MODE_0;
++	spi->bits_per_word = 8;
++	if (!spi->max_speed_hz || spi->max_speed_hz > 25000000)
++		spi->max_speed_hz = 25000000;
++	ret = spi_setup(spi);
++	if (ret)
++		return dev_err_probe(&spi->dev, ret, "spi_setup failed\n");
++
++	fpga->mdev.minor = MISC_DYNAMIC_MINOR;
++	fpga->mdev.name = "peripheral";
++	fpga->mdev.fops = &g7615_fpga_fops;
++	fpga->mdev.mode = 0600;
++	fpga->mdev.parent = &spi->dev;
++
++	ret = misc_register(&fpga->mdev);
++	if (ret)
++		return dev_err_probe(&spi->dev, ret,
++				     "failed to register /dev/peripheral\n");
++
++	if (g7615_fpga_read(fpga, 0x0000, &version))
++		dev_warn(&spi->dev,
++			 "version_data read failed; management bus may not be ready\n");
++	else
++		dev_info(&spi->dev,
++			 "G7615 FPGA management, version_data=0x%08x\n",
++			 version);
++
++	if (!g7615_fpga_read(fpga, 0x000a, &optical))
++		dev_info(&spi->dev, "G7615 FPGA optical_state=0x%08x\n",
++			 optical);
++
++	return 0;
++}
++
++static void g7615_fpga_remove(struct spi_device *spi)
++{
++	struct g7615_fpga *fpga = spi_get_drvdata(spi);
++
++	misc_deregister(&fpga->mdev);
++}
++
++static const struct of_device_id g7615_fpga_of_match[] = {
++	{ .compatible = "zte,g7615-fpga" },
++	{ }
++};
++MODULE_DEVICE_TABLE(of, g7615_fpga_of_match);
++
++static struct spi_driver g7615_fpga_driver = {
++	.driver = {
++		.name = "g7615-fpga-mgmt",
++		.of_match_table = g7615_fpga_of_match,
++		.dev_groups = g7615_fpga_groups,
++	},
++	.probe = g7615_fpga_probe,
++	.remove = g7615_fpga_remove,
++};
++module_spi_driver(g7615_fpga_driver);
++
++MODULE_DESCRIPTION("ZTE G7615 V1 external FPGA management interface");
++MODULE_AUTHOR("ZWRT Project");
++MODULE_LICENSE("GPL");
