@@ -54,7 +54,6 @@ define Package/zte-g7615-oltd/install
 	$(INSTALL_BIN) ./files/zte-g7615-oltd.init $(1)/etc/init.d/zte-g7615-oltd
 	$(INSTALL_CONF) ./files/zte_g7615_oltd.config $(1)/etc/config/zte_g7615_oltd
 	$(INSTALL_BIN) ./files/96_zte-g7615-bridge $(1)/etc/uci-defaults/96_zte-g7615-bridge
-	$(INSTALL_BIN) ./files/97_zte-g7615-no-dhcp $(1)/etc/uci-defaults/97_zte-g7615-no-dhcp
 endef
 
 $(eval $(call BuildPackage,zte-g7615-oltd))

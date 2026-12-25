@@ -24,7 +24,6 @@ No vendor userspace binary, 32-bit glibc runtime, `libminiolt.so`,
 | `files/zte-g7615-oltd.init` | `procd` service with respawn. |
 | `files/zte_g7615_oltd.config` | UCI defaults: enabled, auto-bridge `fttr0` into `br-lan` once. |
 | `files/96_zte-g7615-bridge` | First-boot `uci-defaults` script that adds `fttr0` to `br-lan`. |
-| `files/97_zte-g7615-no-dhcp` | First-boot `uci-defaults` script that disables IPv4 DHCP and IPv6 DHCPv6/RA/NDP servers on `lan`/`wan`. |
 
 ## Hardware path and protocol sequence
 
@@ -93,10 +92,6 @@ stack) is:
 - `/etc/config/zte_g7615_oltd`: `global.main.enabled=1` and
   `auto_bridge=1` by default on boards with `/dev/peripheral`, `mini-olt`
   and `fttr0`; otherwise the init script exits cleanly.
-- Default image policy disables the local IPv4 DHCP and IPv6 DHCPv6/RA/NDP
-  servers (`ignore=1`, `dhcpv4=disabled`, `dhcpv6=disabled`, `ra=disabled`,
-  `ndp=disabled` on `dhcp.lan`/`dhcp.wan`) so the upstream LAN remains the
-  only DHCP server when `fttr0` is bridged into `br-lan`.
 - Validated on G7615-2 RAM with RTL9601D: cold boot, O5, DHCP, bidirectional
   ping, clean stop, `SIGSTOP` lease expiry -> TX off/RTL O1, automatic
   recovery after `SIGCONT`, `SIGKILL`/procd respawn, and RTL full reboot
