@@ -1,0 +1,20 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-only
+# G7615 V1 external-FPGA image default: do not run DHCPv4 or DHCPv6/RA/NDP
+# servers on the LAN bridge.  fttr0 is bridged into br-lan and the lab/upstream
+# LAN already provides DHCP; this gateway must not act as a rogue DHCP server.
+[ -d /sys/class/net/mini-olt ] && [ -d /sys/class/net/fttr0 ] || exit 0
+
+changed=0
+for sec in lan wan; do
+	if uci -q get "dhcp.$sec" >/dev/null 2>&1; then
+		uci set "dhcp.$sec.ignore=1"
+		uci set "dhcp.$sec.dhcpv4=disabled"
+		uci set "dhcp.$sec.dhcpv6=disabled"
+		uci set "dhcp.$sec.ra=disabled"
+		uci set "dhcp.$sec.ndp=disabled"
+		changed=1
+	fi
+done
+[ "$changed" = 1 ] && uci commit dhcp
+exit 0
